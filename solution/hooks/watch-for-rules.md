@@ -55,6 +55,24 @@ A bare order such as "always use early returns" or "never use emojis in commits"
 
 ## When the scope or the reason is missing
 
-Save the rule with what you know, do the task, then end your reply by asking for what is missing: whether the rule is for the whole team or only for them, why it matters, or both in one short question per rule. Ask only for what they haven't said.
+Save the rule with what you know and do the task. Once it is done, ask for what is missing, and only that. The developer should be able to answer with the arrow keys, so ask with the `AskUserQuestion` tool, which shows a menu, and not with a question in your reply.
 
-When they answer, run the command again with the same `rule` (and `folder`) and the `scope` or `why` they gave. It completes the saved line, and moves it to the right file if needed. If they don't answer or don't know, leave it and don't ask again.
+One call holds everything you need to ask, as one menu for the scope and one for the reason. Each question quotes the rule, because the developer may not see your earlier text while the menu is open.
+
+**Scope**: "Who is this rule for: 'Use arrow functions for components'?"
+- The whole team: saved in `CLAUDE.md`, shared through git (`team`)
+- Only me, in this project: saved in `CLAUDE.local.md`, kept out of git (`personal`)
+- Only me, in all my projects: saved in `~/.claude/CLAUDE.md` (`everywhere`; left out when the rule is about one folder)
+
+**Reason**: "Why does this rule matter: 'Use arrow functions for components'?"
+- Two or three reasons that are likely in this project, each a few words long and clearly different from the others. They are suggestions: only the one the developer picks is saved as `why`.
+- The menu adds a choice for typing another answer by itself, so don't add one.
+
+Ask in plain text instead, at the end of your reply, when a menu would be harder to answer than a question:
+- there are more than four things to ask, the most one call can hold
+- you can't think of two believable reasons, so the options would only be filler (the scope can still be a menu)
+- `AskUserQuestion` isn't available
+
+When they answer, run the command again with the same `rule` (and `folder`) and the `scope` or `why` they gave. It completes the saved line, and moves it to the right file if needed. If they close the menu, don't answer or don't know, leave it and don't ask again.
+
+The same goes for any other choice you need from them about a rule, such as which of two saved lines a new rule replaces: a menu when there are two to four clear answers, a plain question otherwise.

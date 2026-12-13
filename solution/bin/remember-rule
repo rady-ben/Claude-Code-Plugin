@@ -211,5 +211,5 @@ ask=''
 [ -z "$ask_scope" ] || ask='whether this rule is for the whole team or only for them (it stays in their personal file until they answer)'
 [ -n "$why" ] || ask="${ask:+$ask, and }why it matters"
 if [ -n "$ask" ] && [ -z "$earlier" ]; then  # asked once, when the rule is first saved
-  echo "Not said yet. After the task, end your reply by asking the developer $ask. When they answer, run remember-rule again with the same rule: and folder: lines, and add scope: or why: from their answer."
+  echo "Not said yet. After the task, ask the developer $ask. Use one AskUserQuestion call, so they can pick an answer from a menu; ask in plain text only if a menu does not fit. When they answer, run remember-rule again with the same rule: and folder: lines, and add scope: or why: from their answer."
 fi
