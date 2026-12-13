@@ -1,36 +1,48 @@
 #!/usr/bin/env bash
-# remember-rule: saves one rule the developer said in the project's CLAUDE.md, with the reason, who said it and when.
+# remember-rule: saves one rule the developer said, with the reason, who said it and when.
 # Claude runs it (see hooks/watch-for-rules.md). It makes no network or model calls.
 #
 #   remember-rule <<'RULE'
 #   rule: Install packages with pnpm, never npm.
+#   scope: team                            (optional: without it, Claude is told to ask)
 #   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
-#   folder: packages/web                   (optional: save in that folder's CLAUDE.md)
+#   folder: packages/web                   (optional: save in that folder instead of the project's top folder)
 #   who: Julia                             (optional: default is the git user name)
 #   replaces: Install packages with npm    (optional: words from the one outdated line to replace)
 #   RULE
+#
+# Where it goes:
+#   scope: team         CLAUDE.md               everyone on the project, through git
+#   scope: personal     CLAUDE.local.md         only this developer, in this project (kept out of git)
+#   scope: everywhere   ~/.claude/CLAUDE.md     only this developer, in all their projects
+#   no scope            CLAUDE.local.md until the developer answers, so nothing reaches the team by mistake
 set -euo pipefail
 
 marker='<!-- never-say-it-twice: new rules go above this line -->'
 no_reason='not given yet'
+team_heading='## Rules we agreed on'
+personal_heading='## My own rules'
 
 fail() { echo "Nothing saved: $1" >&2; exit 1; }
 
 # --- Read the fields ---------------------------------------------------------------------------------------------
-rule='' why='' folder='.' who='' replaces=''
+rule='' scope='' why='' folder='.' who='' replaces=''
 while IFS= read -r line || [ -n "$line" ]; do
   value="$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   case "$line" in
     rule:*)     rule="$value" ;;
+    scope:*)    scope="$value" ;;
     why:*)      why="$value" ;;
     folder:*)   folder="${value:-.}" ;;
     who:*)      who="$value" ;;
     replaces:*) replaces="$value" ;;
     '')         ;;
-    *)          fail "each line must start with rule:, why:, folder:, who: or replaces:, and each value must fit on one line." ;;
+    *)          fail "each line must start with rule:, scope:, why:, folder:, who: or replaces:, and each value must fit on one line." ;;
   esac
 done
 [ -n "$rule" ] || fail "the rule: line is missing."
+case "$scope" in '' | team | personal | everywhere) ;; *) fail "scope: is team, personal or everywhere." ;; esac
+if [ "$scope" = everywhere ] && [ "$folder" != . ]; then fail "a rule for all projects can't be about one folder."; fi
 case "$rule" in *[.!?]) ;; *) rule="$rule." ;; esac
 [ -z "$why" ] || case "$why" in *[.!?]) ;; *) why="$why." ;; esac
 
@@ -40,6 +52,7 @@ root="$(cd "$root" && pwd -P)"
 dir="$(cd "$root" && cd "$folder" 2>/dev/null && pwd -P)" || fail "there is no folder '$folder' in this project."
 case "$dir/" in "$root"/*) ;; *) fail "'$folder' is outside this project." ;; esac
 [ -n "$who" ] || who="$(git -C "$root" config user.name || id -un)"
+who="${who//[()]/}"  # the saved line ends in "(who, date)", so a name can't hold brackets
 
 # --- Never keep a secret -----------------------------------------------------------------------------------------
 text="$(printf '%s\n' "$rule" "$why" "$who")"
@@ -71,33 +84,78 @@ for env in "$root"/.env* "$dir"/.env*; do
 done
 
 # --- Pick the file -----------------------------------------------------------------------------------------------
-file="$dir/CLAUDE.md"
-if [ ! -e "$file" ] && [ -f "$dir/.claude/CLAUDE.md" ]; then file="$dir/.claude/CLAUDE.md"; fi
-shown="${file#"$root"/}"
+team="$dir/CLAUDE.md"
+if [ ! -e "$team" ] && [ -f "$dir/.claude/CLAUDE.md" ]; then team="$dir/.claude/CLAUDE.md"; fi
+personal="$dir/CLAUDE.local.md"
+everywhere="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/CLAUDE.md"
 
-# --- Build the new content ---------------------------------------------------------------------------------------
+shown() {  # shown FILE: its name, short
+  case "$1" in "$root"/*) echo "${1#"$root"/}" ;; "$HOME"/*) echo "~/${1#"$HOME"/}" ;; *) echo "$1" ;; esac
+}
+saved_line() {  # saved_line FILE: the line where this same rule was saved earlier, if any
+  [ ! -f "$1" ] || FIND="- $rule Why: " awk 'index($0, ENVIRON["FIND"]) == 1 { print; exit }' "$1"
+}
+outdated() {  # outdated FILE: how many list lines hold the replaces: words
+  if [ -f "$1" ]; then grep -E '^[[:space:]]*[-*] ' "$1" | grep -cF -- "$replaces" || true; else echo 0; fi
+}
+
+ask_scope=''
+case "$scope" in
+  team)       file="$team" ;;
+  personal)   file="$personal" ;;
+  everywhere) file="$everywhere" ;;
+  *)  # Not said: a rule that updates a saved one stays in the same file. A new one waits in the personal file.
+    file="$personal"
+    if [ -n "$replaces" ]; then
+      [ "$(outdated "$team")" = 0 ] || file="$team"
+      [ "$file" = "$personal" ] || [ "$(outdated "$personal")" = 0 ] ||
+        fail "'replaces' matches a line in both $(shown "$team") and $(shown "$personal"). Add scope: to say which."
+    elif [ -n "$(saved_line "$team")" ]; then file="$team"
+    elif [ -z "$(saved_line "$personal")" ]; then ask_scope=yes
+    fi ;;
+esac
+
+# --- Was this rule, or the one it replaces, saved before? --------------------------------------------------------
 said="($who, $(date +%Y-%m-%d))"
+earlier='' moved_from=''
+if [ -n "$replaces" ]; then
+  hits="$(outdated "$file")"
+  [ "$hits" = 1 ] || fail "'replaces' must match exactly one list line in $(shown "$file"), and it matches $hits."
+else
+  earlier="$(saved_line "$file")"
+  if [ -n "$earlier" ]; then
+    if [ -z "$why" ]; then echo "Already in $(shown "$file"), nothing changed: $earlier"; exit 0; fi
+    replaces="- $rule Why: "
+  else
+    # Saved for someone else than the developer meant: move it.
+    for other in "$team" "$personal"; do
+      [ "$other" != "$file" ] || continue
+      earlier="$(saved_line "$other")"
+      [ -n "$earlier" ] || continue
+      case "$other:$earlier" in
+        "$team:"*"($who, "*) ;;
+        "$team:"*) echo "Already in $(shown "$team") for the whole team, said by someone else. Nothing changed: $earlier"; exit 0 ;;
+      esac
+      moved_from="$other"
+      break
+    done
+  fi
+fi
+# Keep who said it first, when, and the reason if there is no new one.
+if [[ "$earlier" =~ \ (\([^\(\)]*,\ [0-9]{4}-[0-9]{2}-[0-9]{2}\))$ ]]; then
+  said="${BASH_REMATCH[1]}"
+  if [ -z "$why" ]; then
+    why="${earlier#"- $rule Why: "}"
+    why="${why%" $said"}"
+    [ "$why" != "$no_reason." ] || why=''
+  fi
+fi
+
+# --- Write it ----------------------------------------------------------------------------------------------------
+entry="- $rule Why: ${why:-$no_reason.} $said"
 new="$(mktemp)"
 trap 'rm -f "$new"' EXIT
 
-if [ -f "$file" ]; then
-  # The line to replace: the outdated one that was named, or this same rule saved earlier.
-  if [ -n "$replaces" ]; then
-    hits="$(grep -E '^[[:space:]]*[-*] ' "$file" | grep -cF -- "$replaces" || true)"
-    [ "$hits" = 1 ] || fail "'replaces' must match exactly one list line in $shown, and it matches $hits."
-  else
-    same="$(FIND="- $rule Why: " awk 'index($0, ENVIRON["FIND"]) == 1 { print; exit }' "$file")"
-    if [ -n "$same" ]; then
-      if [ -z "$why" ]; then echo "Already in $shown, nothing changed: $same"; exit 0; fi
-      replaces="- $rule Why: "
-      said="(${same##* (}"  # only the reason is new: keep who said the rule, and when
-    fi
-  fi
-elif [ -n "$replaces" ]; then
-  fail "there is no $shown yet, so there is nothing to replace."
-fi
-
-entry="- $rule Why: ${why:-$no_reason.} $said"
 if [ -n "$replaces" ]; then
   FIND="$replaces" ENTRY="$entry" awk '
     !done && /^[[:space:]]*[-*] / && index($0, ENVIRON["FIND"]) { print ENVIRON["ENTRY"]; done = 1; next }
@@ -111,17 +169,47 @@ else
     if [ -s "$file" ]; then
       awk '{ print }' "$file"  # also ends the last line if it had no newline
       echo
-    elif [ -f "$dir/AGENTS.md" ]; then
-      # Claude stops reading AGENTS.md once a CLAUDE.md sits next to it, so import it.
+    elif [ "$file" != "$everywhere" ] && [ -f "$dir/AGENTS.md" ] && [ ! -e "$team" ]; then
+      # Claude stops reading AGENTS.md once a CLAUDE.md or CLAUDE.local.md sits next to it, so import it.
       printf '@AGENTS.md\n\n'
     fi
-    printf '## Rules we agreed on\n\n%s\n%s\n' "$entry" "$marker"
+    if [ "$file" = "$team" ]; then echo "$team_heading"; else echo "$personal_heading"; fi
+    printf '\n%s\n%s\n' "$entry" "$marker"
   } > "$new"
 fi
+mkdir -p "$(dirname "$file")"
 cat "$new" > "$file"  # not mv: keeps the file's permissions, and a symlink stays a symlink
+echo "Saved in $(shown "$file"): $entry"
 
-# --- Tell Claude what happened -----------------------------------------------------------------------------------
-echo "Saved in $shown: $entry"
-if [ -z "$why" ]; then
-  echo "The developer has not said why. After the task, end your reply by asking them why this rule matters. When they answer, run remember-rule again with the same rule: and folder: lines, and their why:."
+if [ -n "$moved_from" ]; then
+  FIND="- $rule Why: " awk '!done && index($0, ENVIRON["FIND"]) == 1 { done = 1; next } { print }' "$moved_from" > "$new"
+  if [ "$moved_from" = "$personal" ] &&
+    ! grep -vxF -e '' -e '@AGENTS.md' -e "$personal_heading" -e "$marker" "$new" | grep -q .; then
+    rm -f "$personal"  # nothing left in it but what this script put there
+  else
+    cat "$new" > "$moved_from"
+  fi
+  echo "Removed from $(shown "$moved_from")."
+fi
+
+# A personal file must not reach the team. .git/info/exclude ignores it on this computer only, with no change to share.
+if [ "$file" = "$personal" ] && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+  if git -C "$root" ls-files --error-unmatch -- "$personal" >/dev/null 2>&1; then
+    echo "Tell the developer: $(shown "$personal") is committed in this repo, so the team can see it."
+  elif ! git -C "$root" check-ignore -q -- "$personal"; then
+    if (cd "$root" && exclude="$(git rev-parse --git-path info/exclude)" && mkdir -p "$(dirname "$exclude")" &&
+      printf '\n# Personal rules saved by never-say-it-twice\nCLAUDE.local.md\n' >> "$exclude") 2>/dev/null; then
+      echo "git now ignores CLAUDE.local.md on this computer (.git/info/exclude)."
+    else
+      echo "Tell the developer: git does not ignore CLAUDE.local.md yet, so it should be added to .gitignore."
+    fi
+  fi
+fi
+
+# --- Tell Claude what to ask -------------------------------------------------------------------------------------
+ask=''
+[ -z "$ask_scope" ] || ask='whether this rule is for the whole team or only for them (it stays in their personal file until they answer)'
+[ -n "$why" ] || ask="${ask:+$ask, and }why it matters"
+if [ -n "$ask" ] && [ -z "$earlier" ]; then  # asked once, when the rule is first saved
+  echo "Not said yet. After the task, end your reply by asking the developer $ask. When they answer, run remember-rule again with the same rule: and folder: lines, and add scope: or why: from their answer."
 fi
