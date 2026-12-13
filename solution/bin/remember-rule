@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# remember-rule: saves one rule the developer said in the project's CLAUDE.md, with the reason, who said it and when.
+# Claude runs it (see hooks/watch-for-rules.md). It makes no network or model calls.
+#
+#   remember-rule <<'RULE'
+#   rule: Install packages with pnpm, never npm.
+#   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
+#   folder: packages/web                   (optional: save in that folder's CLAUDE.md)
+#   who: Julia                             (optional: default is the git user name)
+#   replaces: Install packages with npm    (optional: words from the one outdated line to replace)
+#   RULE
+set -euo pipefail
+
+marker='<!-- never-say-it-twice: new rules go above this line -->'
+no_reason='not given yet'
+
+fail() { echo "Nothing saved: $1" >&2; exit 1; }
+
+# --- Read the fields ---------------------------------------------------------------------------------------------
+rule='' why='' folder='.' who='' replaces=''
+while IFS= read -r line || [ -n "$line" ]; do
+  value="$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  case "$line" in
+    rule:*)     rule="$value" ;;
+    why:*)      why="$value" ;;
+    folder:*)   folder="${value:-.}" ;;
+    who:*)      who="$value" ;;
+    replaces:*) replaces="$value" ;;
+    '')         ;;
+    *)          fail "each line must start with rule:, why:, folder:, who: or replaces:, and each value must fit on one line." ;;
+  esac
+done
+[ -n "$rule" ] || fail "the rule: line is missing."
+case "$rule" in *[.!?]) ;; *) rule="$rule." ;; esac
+[ -z "$why" ] || case "$why" in *[.!?]) ;; *) why="$why." ;; esac
+
+# --- Find the project and the folder -----------------------------------------------------------------------------
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+root="$(cd "$root" && pwd -P)"
+dir="$(cd "$root" && cd "$folder" 2>/dev/null && pwd -P)" || fail "there is no folder '$folder' in this project."
+case "$dir/" in "$root"/*) ;; *) fail "'$folder' is outside this project." ;; esac
+[ -n "$who" ] || who="$(git -C "$root" config user.name || id -un)"
+
+# --- Never keep a secret -----------------------------------------------------------------------------------------
+text="$(printf '%s\n' "$rule" "$why" "$who")"
+secret() { fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; }
+
+# Known key formats, private keys, logins in URLs, NAME=value pairs, and long random-looking strings.
+if printf '%s\n' "$text" | grep -qE \
+  -e 'sk-[A-Za-z0-9_-]{16,}|[sr]k_(live|test)_[A-Za-z0-9]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+' \
+  -e 'npm_[A-Za-z0-9]{20,}|A(KIA|SIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|xox[abeprs]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.' \
+  -e 'PRIVATE KEY|://[^/[:space:]:@]+:[^/[:space:]@]+@' \
+  -e '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{2,}=[^[:space:]]+' \
+  -e '[0-9a-f]{32,}|[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'; then secret; fi
+# "password is hunter2", "api key: abc123", "token=whatever"
+if printf '%s\n' "$text" | grep -qiE \
+  -e '(passw(or)?d|passphrase|secret|token|api[ _-]?key|access[ _-]?key|credentials?|pin)[^[:alnum:]]*=[^[:alnum:]]*[^[:space:]]+' \
+  -e '(passw(or)?d|passphrase|secret|token|key|credentials?|pin)["'\''`]?( is|:)[[:space:]]+[^[:space:]]*[0-9][^[:space:]]*'; then secret; fi
+# A run of 20+ characters that mixes capitals, small letters and digits.
+if printf '%s\n' "$text" | grep -oE '[A-Za-z0-9+_-]{20,}' | grep '[A-Z]' | grep '[a-z]' | grep -q '[0-9]'; then secret; fi
+# Any password, key or token that is in this project's own .env files. The values are only compared, never printed.
+for env in "$root"/.env* "$dir"/.env*; do
+  case "$env" in *.example | *.sample | *.template) continue ;; esac
+  [ -f "$env" ] || continue
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s' "${line%%=*}" | grep -qiE 'pass|pwd|secret|token|key|cred|dsn|auth|_url' || continue
+    value="$(printf '%s' "${line#*=}" | tr -d "\"'\r")"
+    [ "${#value}" -ge 6 ] || continue  # skips values like "true", which ordinary rules contain too
+    case "$text" in *"$value"*) secret ;; esac
+  done < <(grep '=' "$env" || true)
+done
+
+# --- Pick the file -----------------------------------------------------------------------------------------------
+file="$dir/CLAUDE.md"
+if [ ! -e "$file" ] && [ -f "$dir/.claude/CLAUDE.md" ]; then file="$dir/.claude/CLAUDE.md"; fi
+shown="${file#"$root"/}"
+
+# --- Build the new content ---------------------------------------------------------------------------------------
+said="($who, $(date +%Y-%m-%d))"
+new="$(mktemp)"
+trap 'rm -f "$new"' EXIT
+
+if [ -f "$file" ]; then
+  # The line to replace: the outdated one that was named, or this same rule saved earlier.
+  if [ -n "$replaces" ]; then
+    hits="$(grep -E '^[[:space:]]*[-*] ' "$file" | grep -cF -- "$replaces" || true)"
+    [ "$hits" = 1 ] || fail "'replaces' must match exactly one list line in $shown, and it matches $hits."
+  else
+    same="$(FIND="- $rule Why: " awk 'index($0, ENVIRON["FIND"]) == 1 { print; exit }' "$file")"
+    if [ -n "$same" ]; then
+      if [ -z "$why" ]; then echo "Already in $shown, nothing changed: $same"; exit 0; fi
+      replaces="- $rule Why: "
+      said="(${same##* (}"  # only the reason is new: keep who said the rule, and when
+    fi
+  fi
+elif [ -n "$replaces" ]; then
+  fail "there is no $shown yet, so there is nothing to replace."
+fi
+
+entry="- $rule Why: ${why:-$no_reason.} $said"
+if [ -n "$replaces" ]; then
+  FIND="$replaces" ENTRY="$entry" awk '
+    !done && /^[[:space:]]*[-*] / && index($0, ENVIRON["FIND"]) { print ENVIRON["ENTRY"]; done = 1; next }
+    { print }' "$file" > "$new"
+elif [ -f "$file" ] && grep -qF -- "$marker" "$file"; then
+  MARKER="$marker" ENTRY="$entry" awk '
+    !done && index($0, ENVIRON["MARKER"]) { print ENVIRON["ENTRY"]; done = 1 }
+    { print }' "$file" > "$new"
+else
+  {
+    if [ -s "$file" ]; then
+      awk '{ print }' "$file"  # also ends the last line if it had no newline
+      echo
+    elif [ -f "$dir/AGENTS.md" ]; then
+      # Claude stops reading AGENTS.md once a CLAUDE.md sits next to it, so import it.
+      printf '@AGENTS.md\n\n'
+    fi
+    printf '## Rules we agreed on\n\n%s\n%s\n' "$entry" "$marker"
+  } > "$new"
+fi
+cat "$new" > "$file"  # not mv: keeps the file's permissions, and a symlink stays a symlink
+
+# --- Tell Claude what happened -----------------------------------------------------------------------------------
+echo "Saved in $shown: $entry"
+if [ -z "$why" ]; then
+  echo "The developer has not said why. After the task, end your reply by asking them why this rule matters. When they answer, run remember-rule again with the same rule: and folder: lines, and their why:."
+fi

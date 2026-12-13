@@ -1,0 +1,19 @@
+{
+  "description": "Has Claude watch the conversation for rules worth keeping and save them in CLAUDE.md.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-rules.md\"" }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/reminder.md\"" }
+        ]
+      }
+    ]
+  }
+}

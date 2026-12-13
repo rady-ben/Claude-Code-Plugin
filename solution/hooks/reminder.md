@@ -1,0 +1,1 @@
+never-say-it-twice: a habit, constraint, standard or decision in the developer's message that should still hold after this task is saved with `remember-rule` before the task starts. If the developer never said why, the reply ends by asking them.
