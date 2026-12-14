@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Tests for solution/bin/remember-rule. Run: tests/remember-rule
+# Each case gets its own throwaway project and its own fake ~/.claude, so nothing of yours is touched.
+set -uo pipefail
+cmd="$(cd "$(dirname "$0")/.." && pwd)/solution/bin/remember-rule"
+top="$(mktemp -d)"
+trap 'rm -rf "$top"' EXIT
+passed=0 failed=0 n=0
+
+start() {  # start "what this case shows": a fresh project
+  n=$((n + 1)) name="$1"
+  export HOME="$top/$n/home" CLAUDE_CONFIG_DIR="$top/$n/home/.claude"
+  mkdir -p "$HOME/.claude" "$top/$n/shop"
+  cd "$top/$n/shop" || exit 1
+  git init -q . && git config user.name Sam
+  archive="$CLAUDE_CONFIG_DIR/never-say-it-twice/archive.md"
+}
+run() { out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"; }  # run "rule: ..." "scope: ...": one try
+save() {  # the same, then again with the number it asks for
+  run "$@"
+  number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
+  [ -z "$number" ] || run "$@" "checked: $number"
+}
+ok() { passed=$((passed + 1)); }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s: %s\n' "$name" "$1"; printf '%s\n' "$out" | sed 's/^/        /'; }
+says() { case "$out" in *"$1"*) ok ;; *) bad "should say '$1'" ;; esac; }
+not_says() { case "$out" in *"$1"*) bad "should not say '$1'" ;; *) ok ;; esac; }
+has() { if grep -qF -- "$2" "$1" 2>/dev/null; then ok; else bad "$1 should have '$2'"; fi; }
+hasnt() { if grep -qF -- "$2" "$1" 2>/dev/null; then bad "$1 should not have '$2'"; else ok; fi; }
+count() { local c; c="$(grep -cF -- "$2" "$1")"; if [ "$c" = "$3" ]; then ok; else bad "$1 should have '$2' $3 times, has $c"; fi; }
+
+# --- Comparing first ---
+start "no rules yet: saved at once"
+run "rule: Use pnpm" "scope: team" "why: npm breaks CI"
+has CLAUDE.md "- Use pnpm. Why: npm breaks CI. (Sam, "
+
+start "rules in place: nothing is saved before they were compared"
+printf '# Shop\n\n- Use npm.\n' > CLAUDE.md
+printf -- '- Short answers.\n' > CLAUDE.local.md
+printf -- '- Never use emojis.\n' > "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+mkdir -p packages/web node_modules/x && printf -- '- Use yarn here.\n' > packages/web/CLAUDE.md
+printf -- '- Not ours.\n' > node_modules/x/CLAUDE.md
+run "rule: Use pnpm" "scope: team"
+says "Not saved yet"; says "- Use npm."; says "- Short answers."; says "- Never use emojis."; says "- Use yarn here."
+not_says "Not ours"
+hasnt CLAUDE.md pnpm
+run "rule: Use pnpm" "scope: team" "checked: 1"
+says "compare again"; hasnt CLAUDE.md pnpm
+save "rule: Use pnpm" "scope: team"
+has CLAUDE.md "- Use pnpm."
+
+start "a rule written as a paragraph, or in an imported AGENTS.md, is compared too"
+printf 'We indent with tabs.\n' > CLAUDE.md
+run "rule: Indent with spaces" "scope: team"; says "We indent with tabs."
+printf '@AGENTS.md\n' > CLAUDE.md; printf -- '- Tabs please.\n' > AGENTS.md
+run "rule: Indent with spaces" "scope: team"; says "AGENTS.md:"; says "Tabs please."
+
+start "the number is for these words only: another wording or a changed file is compared again"
+printf -- '- Use npm.\n' > CLAUDE.md
+save "rule: Use pnpm" "scope: team" "why: CI"
+old="$number"
+run "rule: Use yarn" "scope: team" "checked: $old"; says "compare again"; hasnt CLAUDE.md yarn
+
+start "a reason given later needs no second comparison"
+printf -- '- Tests sit next to the code.\n' > CLAUDE.md
+save "rule: Use pnpm" "scope: team"; says "why it matters"
+run "rule: Use pnpm" "why: npm breaks CI"
+has CLAUDE.md "- Use pnpm. Why: npm breaks CI. (Sam, "; count CLAUDE.md "Use pnpm" 1
+
+start "a contradiction: both rules side by side, how to ask, and nothing saved"
+printf -- '- Use npm. Why: CI | habit. (Julia, 2026-01-02)\n' > CLAUDE.md; cp CLAUDE.md before
+run "rule: Use pnpm" "scope: team" "contradicts: Use npm"
+says "| Rule | Use npm. | Use pnpm. |"; says '| Why | CI \| habit. | not said |'; says "| Who, when | Julia, 2026-01-02 | Sam, "
+says "CLAUDE.md, for the whole team"; says 'Saved: "Use npm. Why: CI | habit." (Julia, 2026-01-02; CLAUDE.md, for the whole team)'; says 'New: "Use pnpm." (Sam, '; says "Scope both"; cmp -s CLAUDE.md before && ok || bad "CLAUDE.md changed"
+number="$(printf '%s\n' "$out" | sed -n 's/^checked: \([0-9]*\).*/\1/p')"
+run "rule: Use pnpm" "scope: team" "replaces: Use npm" "checked: $number"; says "Saved in CLAUDE.md"
+
+start "the text for session start stays under 10,000 characters, or Claude Code cuts it"
+size="$(wc -c < "$(dirname "$cmd")/../hooks/watch-for-rules.md")"; [ "$size" -lt 10000 ] && ok || bad "it has $size"
+
+# --- 1. Replace ---
+start "replace: the new rule takes the old one's place, the old one is archived"
+printf -- '- First.\n- Use npm. Why: habit. (Julia, 2026-01-02)\n- Last.\n' > CLAUDE.md
+save "rule: Use pnpm" "why: npm breaks CI" "replaces: Use npm"
+has CLAUDE.md "- Use pnpm. Why: npm breaks CI."; hasnt CLAUDE.md "Use npm"
+[ "$(sed -n 2p CLAUDE.md | cut -c1-10)" = "- Use pnpm" ] && ok || bad "should be on line 2"
+has "$archive" "Old rule: Use npm. Why: habit. (Julia, 2026-01-02)"
+has "$archive" "Replaced by: Use pnpm. Why: npm breaks CI. (Sam, "
+has "$archive" "When: $(date +%Y-%m-%d), by Sam"
+not_says "Why: habit"
+[ ! -e CLAUDE.local.md ] && ok || bad "no personal file expected"
+run "rule: Use bun" "scope: team"; not_says "Use npm"; not_says "archive"
+
+start "replace: an old rule over several lines goes away whole"
+printf -- '- Use npm for installs,\n  also in the\n  web package.\n- Last.\n' > CLAUDE.md
+save "rule: Use pnpm" "why: CI" "replaces: also in the web"
+hasnt CLAUDE.md "package"; has CLAUDE.md "- Last."
+has "$archive" "Old rule: Use npm for installs, also in the web package."
+
+start "replace: the old rule can be in another file"
+printf -- '- Answer in French.\n' > CLAUDE.local.md
+save "rule: Answer in English" "scope: team" "why: shared" "replaces: Answer in French"
+has CLAUDE.md "Answer in English"; hasnt CLAUDE.local.md "French"; has "$archive" "Answer in French"
+
+start "replace: two old rules at once"
+printf -- '- Use npm.\n- Keep.\n' > CLAUDE.md; mkdir web; printf -- '- Use yarn here.\n- Stay.\n' > web/CLAUDE.md
+save "rule: Use pnpm" "why: CI" "replaces: Use npm" "replaces: Use yarn"
+count CLAUDE.md "Use pnpm" 1; hasnt web/CLAUDE.md yarn; hasnt web/CLAUDE.md pnpm
+has "$archive" "Use npm"; has "$archive" "Use yarn here"
+
+start "replace: one developer's rule can't remove a team rule"
+printf -- '- Use tabs.\n' > CLAUDE.md
+save "rule: Use spaces" "scope: personal" "replaces: Use tabs"
+says "whole team"; has CLAUDE.md "Use tabs"; [ ! -e "$archive" ] && ok || bad "nothing to archive"
+
+start "replace: a secret in an old handwritten rule is not copied to the archive"
+printf -- '- The admin password is hunter2.\n' > CLAUDE.md
+save "rule: The admin password is in the vault" "why: safety" "replaces: The admin password is hunter2"
+hasnt "$archive" hunter2; has "$archive" "not kept"; hasnt CLAUDE.md hunter2; not_says hunter2
+
+# --- 3. Scope both ---
+start "scope both: both stay and each says where it holds"
+printf -- '* Use npm. Why: habit. (Julia, 2026-01-02)\n' > CLAUDE.md
+save "rule: Use pnpm" "scope: team" "why: CI" "applies: everywhere except packages/legacy" "old: Use npm" "old-applies: only in packages/legacy"
+has CLAUDE.md "* Use npm. Applies: only in packages/legacy. Why: habit. (Julia, 2026-01-02)"
+has CLAUDE.md "* Use pnpm. Applies: everywhere except packages/legacy. Why: CI. (Sam, "
+[ "$(sed -n 2p CLAUDE.md | cut -c1-11)" = "* Use pnpm." ] && ok || bad "the new rule should come right after the old one"
+[ ! -e "$archive" ] && ok || bad "nothing to archive"
+run "rule: Use pnpm" "why: speed"; count CLAUDE.md "Use pnpm" 1; has CLAUDE.md "legacy. Why: speed."
+
+start "scope both: team rule and personal exception, in two files"
+printf -- '- Use tabs.\n' > CLAUDE.md
+save "rule: Use spaces" "scope: personal" "applies: only to me, instead of the team rule" "old: Use tabs" "old-applies: to everyone without a rule of their own"
+has CLAUDE.md "- Use tabs. Applies: to everyone without a rule of their own."; hasnt CLAUDE.md spaces
+has CLAUDE.local.md "- Use spaces. Applies: only to me, instead of the team rule."
+
+start "scope both: the new rule needs a scope too"
+printf -- '- Use npm.\n' > CLAUDE.md
+run "rule: Use pnpm" "old: Use npm" "old-applies: only in legacy"; says "add applies:"
+
+start "scope both: the number from the first comparison still counts"
+printf -- '- Use npm.\n' > CLAUDE.md
+run "rule: Use pnpm" "scope: team"; number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
+run "rule: Use pnpm" "scope: team" "applies: until March" "old: Use npm" "old-applies: from March" "checked: $number"; says "Saved in CLAUDE.md"
+
+# --- 4. Reformulate ---
+start "reformulate: rewording the old rule is compared again, then saved"
+printf -- '- Use npm. Why: habit. (Julia, 2026-01-02)\n- Keep.\n' > CLAUDE.md
+run "rule: Use pnpm" "scope: team"; number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
+run "rule: Use pnpm" "scope: team" "old: Use npm" "old-rule: Publish with npm" "checked: $number"
+says "compare again"; says "becomes: Publish with npm."; has CLAUDE.md "Use npm."
+save "rule: Use pnpm" "scope: team" "old: Use npm" "old-rule: Publish with npm"
+has CLAUDE.md "- Publish with npm. Why: habit. (Sam, "; has CLAUDE.md "- Use pnpm."; hasnt CLAUDE.md "Use npm"
+
+# --- Finding the saved rule ---
+start "unclear words change nothing"
+printf -- '- Use npm in web.\n- Use npm in api.\n- Parent:\n  - child one\n' > CLAUDE.md; cp CLAUDE.md before
+run "rule: Use pnpm" "replaces: Use npm"; says "matches 2 saved rules"
+run "rule: Use pnpm" "replaces: nothing like it"; says "no saved rule has"
+run "rule: Use pnpm" "replaces: Parent"; says "more points under it"
+run "rule: Use pnpm" "old: Use npm in web"; says "needs old-applies"
+run "rule: Use pnpm" "replaces: npm in web" "old: Use npm in web" "old-rule: x"; says "point at the same"
+cmp -s CLAUDE.md before && ok || bad "CLAUDE.md changed"
+
+start "fields after the command are refused, not ignored"
+out="$(printf 'rule: Use pnpm\n' | "$cmd" contradicts: npm 2>&1)"; says "on its own line"; [ ! -e CLAUDE.local.md ] && ok || bad "nothing should be saved"
+
+start "a secret in the new lines is refused"
+printf -- '- Use npm.\n' > CLAUDE.md
+run "rule: Use pnpm" "old: Use npm" "old-rule: The token is abc123"; says "secret"; hasnt CLAUDE.md abc123
+
+start "odd characters survive"
+printf -- '- Use C:\\new & `a|b`.\n' > CLAUDE.md
+save 'rule: Use D:\temp & $HOME "quoted" `x`' "why: 100%" 'replaces: C:\new & `a|b`'
+has CLAUDE.md '- Use D:\temp & $HOME "quoted" `x`. Why: 100%.'; has "$archive" 'Use C:\new & `a|b`.'
+
+# --- Scopes, as before ---
+start "a personal rule stays out of git, and moves when the developer says it is for the team"
+run "rule: Use early returns"; says "whole team or only for them"
+has CLAUDE.local.md "Use early returns"; git check-ignore -q CLAUDE.local.md && ok || bad "should be ignored"
+run "rule: Use early returns" "scope: team" "why: easier to read"
+has CLAUDE.md "- Use early returns. Why: easier to read."; [ ! -e CLAUDE.local.md ] && ok || bad "empty personal file should go"
+
+start "a rule for all projects"
+run "rule: No emojis" "scope: everywhere" "why: noise"; has "$CLAUDE_CONFIG_DIR/CLAUDE.md" "- No emojis."
+
+start "outside git"
+rm -rf .git; printf -- '- Use npm.\n' > CLAUDE.md
+save "rule: Use pnpm" "who: Ana" "why: CI" "replaces: Use npm"; has CLAUDE.md "(Ana, "
+
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]

@@ -32,7 +32,14 @@ Each field is a single line. `rule` is required; the others are optional:
 - `why`: the reason the developer gave, anywhere in the conversation. Never a guess of your own, even an obvious one.
 - `folder`: the folder the rule is about, such as `packages/web`, when it doesn't concern the whole project. The rule then goes in that folder's file.
 - `who`: only when the developer says the rule comes from someone else. Otherwise the command uses their git name.
-- `replaces`: words from the one saved line that this rule makes outdated. That line is replaced, so the files never say two opposite things. Without `scope`, the new rule stays in the file the old line was in. A developer's own preference doesn't replace a team rule.
+- `applies`: when or where the rule holds, if not always: "only in packages/web", "until 2027-03-01".
+
+When there are rules in place already, the command doesn't save at once. It lists them, from every instruction file in the project and the developer's own, and gives a number. Compare the new rule with each one by what it means, not by its words: two rules contradict each other when you couldn't follow both in the same situation. "Use pnpm" contradicts "Install packages with npm"; "Use pnpm" and "Keep dependencies few" go together.
+- Nothing contradicts: run the same command again with the `checked:` line it gives. This needs no word to the developer.
+- A saved rule already says the same: don't save it again.
+- A saved rule contradicts it: run the same command again with `contradicts:` and words from that saved rule. The answer shows both rules side by side and explains how to ask the developer what should happen. Ask right away, before the task, even if you think you know the answer: nothing is saved until they choose, and this is the one question that doesn't wait until the task is done.
+
+Replaced rules go to an archive outside the project, for the developer only. Never open it, search it or quote it: those rules no longer hold.
 
 A password, key, token or `.env` value never goes in any field. Say where it is kept instead.
 
@@ -75,4 +82,4 @@ Ask in plain text instead, at the end of your reply, when a menu would be harder
 
 When they answer, run the command again with the same `rule` (and `folder`) and the `scope` or `why` they gave. It completes the saved line, and moves it to the right file if needed. If they close the menu, don't answer or don't know, leave it and don't ask again.
 
-The same goes for any other choice you need from them about a rule, such as which of two saved lines a new rule replaces: a menu when there are two to four clear answers, a plain question otherwise.
+The same goes for any other choice you need from them about a rule, such as which of two saved rules they mean: a menu when there are two to four clear answers, a plain question otherwise.

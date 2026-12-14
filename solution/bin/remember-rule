@@ -5,10 +5,11 @@
 #   remember-rule <<'RULE'
 #   rule: Install packages with pnpm, never npm.
 #   scope: team                            (optional: without it, Claude is told to ask)
+#   applies: only in packages/web          (optional: when or where the rule holds, if not always)
 #   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
 #   folder: packages/web                   (optional: save in that folder instead of the project's top folder)
 #   who: Julia                             (optional: default is the git user name)
-#   replaces: Install packages with npm    (optional: words from the one outdated line to replace)
+#   checked: 1234567890                    (the number this command gives once it has listed the rules to compare with)
 #   RULE
 #
 # Where it goes:
@@ -16,187 +17,434 @@
 #   scope: personal     CLAUDE.local.md         only this developer, in this project (kept out of git)
 #   scope: everywhere   ~/.claude/CLAUDE.md     only this developer, in all their projects
 #   no scope            CLAUDE.local.md until the developer answers, so nothing reaches the team by mistake
+#
+# Contradictions. A script can't tell whether two rules contradict each other, but Claude can. So a new rule isn't
+# saved at first: this command lists the rules already in place, and saves once Claude has compared them and sends
+# the checked: number. The number changes when a rule is reworded, so a new wording is always compared again.
+#   contradicts: Install packages with npm words from a saved rule that the new one contradicts: shows both side by
+#                                          side, and how to ask the developer (lib/when-rules-contradict.md)
+# Once the developer has chosen, these lines carry it out (repeat them for a second saved rule):
+#   replaces: Install packages with npm    words from a saved rule that goes away: it moves to the archive
+#   old: Install packages with npm         words from a saved rule that stays, followed by what changes in it:
+#   old-applies: only in packages/legacy     when or where it holds from now on
+#   old-rule: Install the CLI with npm.      its new wording
+#
+# The archive is ~/.claude/never-say-it-twice/archive.md. It is for the developer: nothing loads it into Claude's
+# context, and it is outside the project so that Claude doesn't come across it in a search either.
 set -euo pipefail
 
 marker='<!-- never-say-it-twice: new rules go above this line -->'
 no_reason='not given yet'
 team_heading='## Rules we agreed on'
 personal_heading='## My own rules'
+config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+everywhere="$config/CLAUDE.md"
+archive="$config/never-say-it-twice/archive.md"
+S=$'\x1f'  # separates columns in the temporary files; never part of a rule
 
 fail() { echo "Nothing saved: $1" >&2; exit 1; }
+[ $# = 0 ] || fail "every field goes on its own line between <<'RULE' and RULE, not after the command."
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 
 # --- Read the fields ---------------------------------------------------------------------------------------------
-rule='' scope='' why='' folder='.' who='' replaces=''
+rule='' scope='' applies='' why='' folder='' who='' checked='' show=''
+changes=0  # saved rules to change: change_find[i] finds one, change_kind[i] says what to do: show, replace or edit
 while IFS= read -r line || [ -n "$line" ]; do
-  value="$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  value="$(printf '%s' "${line#*:}" | tr '\t\037' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   case "$line" in
     rule:*)     rule="$value" ;;
     scope:*)    scope="$value" ;;
+    applies:*)  applies="$value" ;;
     why:*)      why="$value" ;;
-    folder:*)   folder="${value:-.}" ;;
+    folder:*)   folder="$value" ;;
     who:*)      who="$value" ;;
-    replaces:*) replaces="$value" ;;
+    checked:*)  checked="$value" ;;
+    contradicts:* | replaces:* | old:*)
+      [ -n "$value" ] || fail "${line%%:*}: needs a few words from the saved rule."
+      change_find[changes]="$value" change_applies[changes]='' change_rule[changes]=''
+      case "$line" in
+        contradicts:*) change_kind[changes]=show show=yes ;;
+        replaces:*)    change_kind[changes]=replace ;;
+        *)             change_kind[changes]=edit ;;
+      esac
+      changes=$((changes + 1)) ;;
+    old-applies:* | old-rule:*)
+      if [ "$changes" = 0 ] || [ "${change_kind[changes - 1]}" != edit ]; then
+        fail "${line%%:*}: goes after the old: line it belongs to."
+      fi
+      case "$line" in
+        old-applies:*) change_applies[changes - 1]="$value" ;;
+        *)             change_rule[changes - 1]="$value" ;;
+      esac ;;
     '')         ;;
-    *)          fail "each line must start with rule:, scope:, why:, folder:, who: or replaces:, and each value must fit on one line." ;;
+    *)          fail "each line must start with rule:, scope:, applies:, why:, folder:, who:, checked:, contradicts:, replaces:, old:, old-applies: or old-rule:, and each value must fit on one line." ;;
   esac
 done
 [ -n "$rule" ] || fail "the rule: line is missing."
 case "$scope" in '' | team | personal | everywhere) ;; *) fail "scope: is team, personal or everywhere." ;; esac
-if [ "$scope" = everywhere ] && [ "$folder" != . ]; then fail "a rule for all projects can't be about one folder."; fi
-case "$rule" in *[.!?]) ;; *) rule="$rule." ;; esac
-[ -z "$why" ] || case "$why" in *[.!?]) ;; *) why="$why." ;; esac
+if [ "$scope" = everywhere ] && [ "${folder:-.}" != . ]; then fail "a rule for all projects can't be about one folder."; fi
+
+sentence() { case "$1" in '' | *[.!?]) printf '%s' "$1" ;; *) printf '%s.' "$1" ;; esac; }
+rule="$(sentence "$rule")" applies="$(sentence "$applies")" why="$(sentence "$why")"
+for ((i = 0; i < changes; i++)); do
+  change_applies[i]="$(sentence "${change_applies[i]}")"
+  change_rule[i]="$(sentence "${change_rule[i]}")"
+  [ "${change_kind[i]}" = edit ] || continue
+  [ -n "${change_applies[i]}${change_rule[i]}" ] || fail "old: needs old-applies: or old-rule: after it."
+  if [ -n "${change_applies[i]}" ] && [ -z "$applies" ]; then
+    fail "when both rules stay, each says where it holds: add applies: for the new rule."
+  fi
+done
 
 # --- Find the project and the folder -----------------------------------------------------------------------------
 root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 root="$(cd "$root" && pwd -P)"
-dir="$(cd "$root" && cd "$folder" 2>/dev/null && pwd -P)" || fail "there is no folder '$folder' in this project."
+dir="$(cd "$root" && cd "${folder:-.}" 2>/dev/null && pwd -P)" || fail "there is no folder '$folder' in this project."
 case "$dir/" in "$root"/*) ;; *) fail "'$folder' is outside this project." ;; esac
-[ -n "$who" ] || who="$(git -C "$root" config user.name || id -un)"
-who="${who//[()]/}"  # the saved line ends in "(who, date)", so a name can't hold brackets
+me="$(git -C "$root" config user.name || id -un)"
+me="${me//[()]/}"  # the saved line ends in "(who, date)", so a name can't hold brackets
+who="${who//[()]/}"
+[ -n "$who" ] || who="$me"
+today="$(date +%Y-%m-%d)"
 
 # --- Never keep a secret -----------------------------------------------------------------------------------------
-text="$(printf '%s\n' "$rule" "$why" "$who")"
-secret() { fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; }
+has_secret() {  # has_secret TEXT
+  local text="$1" env line value
+  # Known key formats, private keys, logins in URLs, NAME=value pairs, and long random-looking strings.
+  if printf '%s\n' "$text" | grep -qE \
+    -e 'sk-[A-Za-z0-9_-]{16,}|[sr]k_(live|test)_[A-Za-z0-9]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+' \
+    -e 'npm_[A-Za-z0-9]{20,}|A(KIA|SIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|xox[abeprs]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.' \
+    -e 'PRIVATE KEY|://[^/[:space:]:@]+:[^/[:space:]@]+@' \
+    -e '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{2,}=[^[:space:]]+' \
+    -e '[0-9a-f]{32,}|[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'; then return 0; fi
+  # "password is hunter2", "api key: abc123", "token=whatever"
+  if printf '%s\n' "$text" | grep -qiE \
+    -e '(passw(or)?d|passphrase|secret|token|api[ _-]?key|access[ _-]?key|credentials?|pin)[^[:alnum:]]*=[^[:alnum:]]*[^[:space:]]+' \
+    -e '(passw(or)?d|passphrase|secret|token|key|credentials?|pin)["'\''`]?( is|:)[[:space:]]+[^[:space:]]*[0-9][^[:space:]]*'; then return 0; fi
+  # A run of 20+ characters that mixes capitals, small letters and digits.
+  if printf '%s\n' "$text" | grep -oE '[A-Za-z0-9+_-]{20,}' | grep '[A-Z]' | grep '[a-z]' | grep -q '[0-9]'; then return 0; fi
+  # Any password, key or token that is in this project's own .env files. The values are only compared, never printed.
+  for env in "$root"/.env* "$dir"/.env*; do
+    case "$env" in *.example | *.sample | *.template) continue ;; esac
+    [ -f "$env" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s' "${line%%=*}" | grep -qiE 'pass|pwd|secret|token|key|cred|dsn|auth|_url' || continue
+      value="$(printf '%s' "${line#*=}" | tr -d "\"'\r")"
+      [ "${#value}" -ge 6 ] || continue  # skips values like "true", which ordinary rules contain too
+      case "$text" in *"$value"*) return 0 ;; esac
+    done < <(grep '=' "$env" || true)
+  done
+  return 1
+}
+text="$(printf '%s\n' "$rule" "$applies" "$why" "$who")"
+for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_applies[i]}"$'\n'"${change_rule[i]}"; done
+if has_secret "$text"; then fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; fi
 
-# Known key formats, private keys, logins in URLs, NAME=value pairs, and long random-looking strings.
-if printf '%s\n' "$text" | grep -qE \
-  -e 'sk-[A-Za-z0-9_-]{16,}|[sr]k_(live|test)_[A-Za-z0-9]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+' \
-  -e 'npm_[A-Za-z0-9]{20,}|A(KIA|SIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|xox[abeprs]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.' \
-  -e 'PRIVATE KEY|://[^/[:space:]:@]+:[^/[:space:]@]+@' \
-  -e '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{2,}=[^[:space:]]+' \
-  -e '[0-9a-f]{32,}|[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'; then secret; fi
-# "password is hunter2", "api key: abc123", "token=whatever"
-if printf '%s\n' "$text" | grep -qiE \
-  -e '(passw(or)?d|passphrase|secret|token|api[ _-]?key|access[ _-]?key|credentials?|pin)[^[:alnum:]]*=[^[:alnum:]]*[^[:space:]]+' \
-  -e '(passw(or)?d|passphrase|secret|token|key|credentials?|pin)["'\''`]?( is|:)[[:space:]]+[^[:space:]]*[0-9][^[:space:]]*'; then secret; fi
-# A run of 20+ characters that mixes capitals, small letters and digits.
-if printf '%s\n' "$text" | grep -oE '[A-Za-z0-9+_-]{20,}' | grep '[A-Z]' | grep '[a-z]' | grep -q '[0-9]'; then secret; fi
-# Any password, key or token that is in this project's own .env files. The values are only compared, never printed.
-for env in "$root"/.env* "$dir"/.env*; do
-  case "$env" in *.example | *.sample | *.template) continue ;; esac
-  [ -f "$env" ] || continue
-  while IFS= read -r line || [ -n "$line" ]; do
-    printf '%s' "${line%%=*}" | grep -qiE 'pass|pwd|secret|token|key|cred|dsn|auth|_url' || continue
-    value="$(printf '%s' "${line#*=}" | tr -d "\"'\r")"
-    [ "${#value}" -ge 6 ] || continue  # skips values like "true", which ordinary rules contain too
-    case "$text" in *"$value"*) secret ;; esac
-  done < <(grep '=' "$env" || true)
-done
-
-# --- Pick the file -----------------------------------------------------------------------------------------------
+# --- Read the rules already in place -----------------------------------------------------------------------------
 team="$dir/CLAUDE.md"
 if [ ! -e "$team" ] && [ -f "$dir/.claude/CLAUDE.md" ]; then team="$dir/.claude/CLAUDE.md"; fi
 personal="$dir/CLAUDE.local.md"
-everywhere="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/CLAUDE.md"
 
 shown() {  # shown FILE: its name, short
   case "$1" in "$root"/*) echo "${1#"$root"/}" ;; "$HOME"/*) echo "~/${1#"$HOME"/}" ;; *) echo "$1" ;; esac
 }
-saved_line() {  # saved_line FILE: the line where this same rule was saved earlier, if any
-  [ ! -f "$1" ] || FIND="- $rule Why: " awk 'index($0, ENVIRON["FIND"]) == 1 { print; exit }' "$1"
-}
-outdated() {  # outdated FILE: how many list lines hold the replaces: words
-  if [ -f "$1" ]; then grep -E '^[[:space:]]*[-*] ' "$1" | grep -cF -- "$replaces" || true; else echo 0; fi
+kind_of() {  # kind_of FILE: who its rules are for
+  case "$1" in "$everywhere") echo everywhere ;; */CLAUDE.local.md) echo personal ;; *) echo team ;; esac
 }
 
+# Every instruction file of the project, in any folder, and the developer's own. AGENTS.md counts where Claude reads it.
+depth=8
+[ "$root" != "$(cd "$HOME" && pwd -P)" ] || depth=1  # not a project: don't search the whole home folder
+{
+  printf '%s\n' "$team" "$personal" "$everywhere"
+  find "$root" -maxdepth "$depth" \
+    \( -name node_modules -o -name .git -o -name vendor -o -name .venv -o -name dist -o -path '*/.claude/worktrees' \) -prune \
+    -o \( -name CLAUDE.md -o -name CLAUDE.local.md -o -name AGENTS.md \) -print 2>/dev/null | sort || true
+} | awk '!seen[$0]++' | while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  case "$f" in */AGENTS.md)
+    beside="${f%/AGENTS.md}/CLAUDE.md"
+    [ ! -f "$beside" ] || grep -q '@\(\./\)\{0,1\}AGENTS\.md' "$beside" || continue ;;
+  esac
+  printf '%s\n' "$f"
+done > "$tmp/files"
+
+# Each list item: file, first line, last line, whether it has points under it, its bullet, and its text on one line.
+while IFS= read -r f; do
+  FILE="$f" awk -v S="$S" '
+    function flush() { if (start) print ENVIRON["FILE"] S start S end S under S bullet S text; start = 0 }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(```|~~~)/ { flush(); code = !code; next }
+    code { next }
+    match($0, /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]+/) {
+      mark = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1)
+      match(mark, /^[[:space:]]*/); indent = RLENGTH
+      if (start && indent > last_indent) under = 1
+      flush()
+      start = end = NR; under = 0; bullet = mark; text = rest; last_indent = indent
+      next
+    }
+    /^[[:space:]]*$/ || /^#/ || /^[[:space:]]*<!--/ { flush(); next }
+    start { sub(/^[[:space:]]+/, ""); text = text " " $0; end = NR }
+    END { flush() }' "$f"
+done < "$tmp/files" > "$tmp/items"
+
+split_rule() {  # split_rule TEXT: sets p_rule, p_applies, p_why and p_said from "Rule. Applies: x. Why: y. (who, date)"
+  p_rule="$1" p_applies='' p_why='' p_said=''
+  if [[ "$p_rule" =~ \ (\([^\(\)]*,\ [0-9]{4}-[0-9]{2}-[0-9]{2}\))$ ]]; then
+    p_said="${BASH_REMATCH[1]}"
+    p_rule="${p_rule%" $p_said"}"
+  fi
+  case "$p_rule" in *" Why: "*) p_why="${p_rule#*" Why: "}" p_rule="${p_rule%%" Why: "*}" ;; esac
+  case "$p_rule" in *" Applies: "*) p_applies="${p_rule#*" Applies: "}" p_rule="${p_rule%%" Applies: "*}" ;; esac
+}
+join_rule() {  # join_rule RULE APPLIES WHY SAID: the other way round
+  printf '%s' "$1${2:+ Applies: $2}${3:+ Why: $3}${4:+ $4}"
+}
+saved_item() {  # saved_item FILE: the item where this same rule was saved earlier, if any
+  FILE="$1" RULE="$rule" awk -F "$S" '
+    $1 == ENVIRON["FILE"] && ($6 == ENVIRON["RULE"] || index($6, ENVIRON["RULE"] " Why: ") == 1 ||
+      index($6, ENVIRON["RULE"] " Applies: ") == 1) { print; exit }' "$tmp/items"
+}
+
+# --- Find the saved rules to change ------------------------------------------------------------------------------
+# One rule can be in two files with the same text: then each copy changes. Two different rules: Claude must say which.
+: > "$tmp/hits"  # number of the change, then the item
+for ((i = 0; i < changes; i++)); do
+  words="${change_find[i]}"
+  FIND="$words" awk -F "$S" '$6 == ENVIRON["FIND"]' "$tmp/items" > "$tmp/found"
+  [ -s "$tmp/found" ] || FIND="$words" awk -F "$S" 'index($6, ENVIRON["FIND"])' "$tmp/items" > "$tmp/found"
+  different="$(awk -F "$S" '!seen[$6]++ { n++ } END { print n + 0 }' "$tmp/found")"
+  [ "$different" != 0 ] ||
+    fail "no saved rule has the words '$words'. If they are in a paragraph, first put that sentence on its own line as a list item (- ...) in the same file, then run this again."
+  [ "$different" = 1 ] || fail "'$words' matches $different saved rules. Use more words from the right one:
+$(while IFS="$S" read -r f _ _ _ _ text; do echo "  $(shown "$f"): $text"; done < "$tmp/found")"
+  while IFS="$S" read -r f start end under bullet text; do
+    split_rule "$text"
+    if [ "$under" = 1 ]; then fail "'$words' is in $(shown "$f") with more points under it. First put it on its own line, without points under it, then run this again."; fi
+    if [ "$p_rule" = "$rule" ]; then fail "'$words' is the rule you are saving, not another one."; fi
+    if [ "${change_kind[i]}" = replace ] && [ "$(kind_of "$f")" = team ]; then
+      case "$scope" in personal | everywhere)
+        fail "one developer's own rule can't replace a rule of the whole team, in $(shown "$f"). Either it is for the team (scope: team), or both stay (old: and old-applies:)." ;;
+      esac
+    fi
+    if cut -d "$S" -f 2-4 "$tmp/hits" | grep -qxF -- "$f$S$start$S$end"; then fail "two lines of this command point at the same saved rule: '$words'."; fi
+    printf '%s\n' "$i$S$f$S$start$S$end$S$under$S$bullet$S$text" >> "$tmp/hits"
+  done < "$tmp/found"
+done
+replaced_file=''
+while IFS="$S" read -r i f _; do
+  if [ "${change_kind[i]}" = replace ]; then replaced_file="$f"; break; fi
+done < "$tmp/hits"
+
+# --- Pick the file -----------------------------------------------------------------------------------------------
 ask_scope=''
 case "$scope" in
   team)       file="$team" ;;
   personal)   file="$personal" ;;
   everywhere) file="$everywhere" ;;
-  *)  # Not said: a rule that updates a saved one stays in the same file. A new one waits in the personal file.
+  *)  # Not said: a rule that replaces a saved one takes its place. A new one waits in the personal file.
     file="$personal"
-    if [ -n "$replaces" ]; then
-      [ "$(outdated "$team")" = 0 ] || file="$team"
-      [ "$file" = "$personal" ] || [ "$(outdated "$personal")" = 0 ] ||
-        fail "'replaces' matches a line in both $(shown "$team") and $(shown "$personal"). Add scope: to say which."
-    elif [ -n "$(saved_line "$team")" ]; then file="$team"
-    elif [ -z "$(saved_line "$personal")" ]; then ask_scope=yes
+    if [ -n "$replaced_file" ]; then
+      file="$replaced_file"
+      if [ -n "$folder" ]; then
+        case "$(kind_of "$replaced_file")" in team) file="$team" ;; *) file="$personal" ;; esac
+      fi
+    elif [ -n "$(saved_item "$team")" ]; then file="$team"
+    elif [ -z "$(saved_item "$personal")" ]; then ask_scope=yes
     fi ;;
 esac
 
-# --- Was this rule, or the one it replaces, saved before? --------------------------------------------------------
-said="($who, $(date +%Y-%m-%d))"
-earlier='' moved_from=''
-if [ -n "$replaces" ]; then
-  hits="$(outdated "$file")"
-  [ "$hits" = 1 ] || fail "'replaces' must match exactly one list line in $(shown "$file"), and it matches $hits."
+# --- Was this rule saved before? ---------------------------------------------------------------------------------
+said="($who, $today)"
+moved_from=''
+earlier="$(saved_item "$file")"
+if [ -n "$earlier" ]; then
+  if [ -z "$why$applies" ] && [ "$changes" = 0 ]; then
+    echo "Already in $(shown "$file"), nothing changed: - ${earlier##*"$S"}"; exit 0
+  fi
 else
-  earlier="$(saved_line "$file")"
-  if [ -n "$earlier" ]; then
-    if [ -z "$why" ]; then echo "Already in $(shown "$file"), nothing changed: $earlier"; exit 0; fi
-    replaces="- $rule Why: "
-  else
-    # Saved for someone else than the developer meant: move it.
-    for other in "$team" "$personal"; do
-      [ "$other" != "$file" ] || continue
-      earlier="$(saved_line "$other")"
-      [ -n "$earlier" ] || continue
-      case "$other:$earlier" in
-        "$team:"*"($who, "*) ;;
-        "$team:"*) echo "Already in $(shown "$team") for the whole team, said by someone else. Nothing changed: $earlier"; exit 0 ;;
-      esac
-      moved_from="$other"
-      break
-    done
+  # Saved for someone else than the developer meant: move it.
+  for other in "$team" "$personal"; do
+    [ "$other" != "$file" ] || continue
+    earlier="$(saved_item "$other")"
+    [ -n "$earlier" ] || continue
+    case "$other:$earlier" in
+      "$team:"*"($who, "*) ;;
+      "$team:"*) echo "Already in $(shown "$team") for the whole team, said by someone else. Nothing changed: - ${earlier##*"$S"}"; exit 0 ;;
+    esac
+    moved_from="$other"
+    break
+  done
+fi
+# Keep who said it first, when, and the rest of the line where there is nothing new.
+if [ -n "$earlier" ]; then
+  split_rule "${earlier##*"$S"}"
+  said="${p_said:-$said}"
+  applies="${applies:-$p_applies}"
+  if [ -z "$why" ] && [ "$p_why" != "$no_reason." ]; then why="$p_why"; fi
+fi
+
+# What each changed rule will say.
+changed_text() {  # changed_text NUMBER TEXT
+  split_rule "$2"
+  if [ -n "${change_rule[$1]}" ]; then p_rule="${change_rule[$1]}" p_said="($me, $today)"; fi
+  join_rule "$p_rule" "${change_applies[$1]:-$p_applies}" "$p_why" "$p_said"
+}
+
+# --- Compare with the rules in place first -----------------------------------------------------------------------
+# Not for a rule that is already saved and only gets its reason or its scope: it was compared the first time.
+if [ -z "$earlier" ] || [ "$changes" != 0 ]; then
+  while IFS= read -r f; do
+    FILE="$(shown "$f")" MARKER="$marker" awk '
+      /^[[:space:]]*(```|~~~)/ { code = !code; next }
+      code || /^[[:space:]]*$/ || /^[[:space:]]*<!--.*-->[[:space:]]*$/ || /^[[:space:]]*@[^[:space:]]+[[:space:]]*$/ { next }
+      /^#+[[:space:]]/ { heading = heading "  " $0 "\n"; next }
+      { if (!any++) print "\n" ENVIRON["FILE"] ":"; printf "%s", heading; heading = ""; print "  " $0 }' "$f"
+  done < "$tmp/files" > "$tmp/rules"
+  number="$({
+    printf '%s\n' "$rule"
+    for ((i = 0; i < changes; i++)); do [ -z "${change_rule[i]}" ] || printf '%s\n' "${change_rule[i]}"; done
+    cat "$tmp/rules"
+  } | cksum | cut -d ' ' -f 1)"
+  if [ -n "$show" ]; then
+    cell() { printf '%s' "$1" | sed 's/|/\\|/g'; }
+    for_whom() { case "$(kind_of "$1")" in team) echo 'the whole team' ;; personal) echo 'only you, in this project' ;; *) echo 'only you, in all your projects' ;; esac; }
+    echo "Nothing saved. The rules side by side:"
+    while IFS="$S" read -r i f _ _ _ _ text; do
+      split_rule "$text"
+      [ "$p_why" != "$no_reason." ] || p_why=''
+      printf '\n| | Saved rule | New rule |\n|---|---|---|\n'
+      printf '| Rule | %s | %s |\n' "$(cell "$p_rule")" "$(cell "$rule")"
+      [ -z "$p_applies$applies" ] || printf '| Applies | %s | %s |\n' "$(cell "${p_applies:-always}")" "$(cell "${applies:-always}")"
+      printf '| Why | %s | %s |\n' "$(cell "${p_why:-not said}")" "$(cell "${why:-not said}")"
+      printf '| Who, when | %s | %s |\n' "$(cell "$(printf '%s' "${p_said:-not known}" | tr -d '()')")" "$(cell "$who, $today")"
+      printf '| Where | %s, for %s | not saved yet |\n' "$(shown "$f")" "$(for_whom "$f")"
+      # The same for the menu, where a table doesn't fit.
+      printf 'Saved: "%s" (%s; %s, for %s)\n' "$(join_rule "$p_rule" "$p_applies" "$p_why" '')" \
+        "$(printf '%s' "${p_said:-not known who said it}" | tr -d '()')" "$(shown "$f")" "$(for_whom "$f")" >> "$tmp/question"
+    done < "$tmp/hits"
+    printf '\nThe question for the menu:\n\nThese rules contradict each other.\n'
+    cat "$tmp/question"
+    printf 'New: "%s" (%s, %s)\nWhat should happen?\n\n' "$(join_rule "$rule" "$applies" "$why" '')" "$who" "$today"
+    cat "$(dirname "$0")/../lib/when-rules-contradict.md"
+    printf '\nchecked: %s (valid as long as neither rule is reworded)\n' "$number"
+    exit 0
+  fi
+  if [ -s "$tmp/rules" ] && [ "$checked" != "$number" ]; then
+    if [ -n "$checked" ]; then echo "Not saved yet: a rule was reworded or a file changed since that check, so compare again."
+    else echo "Not saved yet: first compare the new rule with the rules already in place."; fi
+    printf '\nNew rule: %s\n' "$(join_rule "$rule" "$applies" "$why" '')"
+    while IFS="$S" read -r i f _ _ _ _ text; do
+      if [ "${change_kind[i]}" = replace ]; then echo "Goes away, so leave it out of the comparison: $text"
+      else echo "Saved rule: $text"; echo "  becomes: $(changed_text "$i" "$text")"; fi
+    done < "$tmp/hits"
+    cat "$tmp/rules"
+    cat <<TEXT
+
+Two rules contradict each other when Claude can't follow both in the same situation, whatever words they use.
+- Nothing contradicts: run the same command again with one more line, checked: $number
+- A rule in place already says the same: don't save it again.
+- A rule in place contradicts it: don't choose yourself. Run the same command again with one more line, contradicts: and words from that rule. It shows both side by side and explains how to ask the developer.
+TEXT
+    exit 0
   fi
 fi
-# Keep who said it first, when, and the reason if there is no new one.
-if [[ "$earlier" =~ \ (\([^\(\)]*,\ [0-9]{4}-[0-9]{2}-[0-9]{2}\))$ ]]; then
-  said="${BASH_REMATCH[1]}"
-  if [ -z "$why" ]; then
-    why="${earlier#"- $rule Why: "}"
-    why="${why%" $said"}"
-    [ "$why" != "$no_reason." ] || why=''
+
+# --- Archive the replaced rules ----------------------------------------------------------------------------------
+# Before anything is changed, so a rule is never lost.
+entry="$(join_rule "$rule" "$applies" "${why:-$no_reason.}" "$said")"
+archived=''
+while IFS="$S" read -r i f _ _ _ _ text; do
+  [ "${change_kind[i]}" = replace ] || continue
+  if has_secret "$text"; then text='[not kept: it looked like it held a secret]'; fi
+  if [ ! -e "$archive" ]; then
+    mkdir -p "$(dirname "$archive")"
+    printf '# Replaced rules\n\nKept by never-say-it-twice for you to look up. None of these apply any more, and Claude does not read them.\n' > "$archive"
   fi
-fi
+  printf '\n- Old rule: %s\n  Replaced by: %s\n  When: %s, by %s\n  Was in: %s\n' "$text" "$entry" "$today" "$me" "$f" >> "$archive"
+  archived="${archived}Moved to the archive, from $(shown "$f"): the rule this one replaces."$'\n'
+done < "$tmp/hits"
 
 # --- Write it ----------------------------------------------------------------------------------------------------
-entry="- $rule Why: ${why:-$no_reason.} $said"
-new="$(mktemp)"
-trap 'rm -f "$new"' EXIT
-
-if [ -n "$replaces" ]; then
-  FIND="$replaces" ENTRY="$entry" awk '
-    !done && /^[[:space:]]*[-*] / && index($0, ENVIRON["FIND"]) { print ENVIRON["ENTRY"]; done = 1; next }
-    { print }' "$file" > "$new"
-elif [ -f "$file" ] && grep -qF -- "$marker" "$file"; then
-  MARKER="$marker" ENTRY="$entry" awk '
-    !done && index($0, ENVIRON["MARKER"]) { print ENVIRON["ENTRY"]; done = 1 }
-    { print }' "$file" > "$new"
-else
-  {
-    if [ -s "$file" ]; then
-      awk '{ print }' "$file"  # also ends the last line if it had no newline
-      echo
-    elif [ "$file" != "$everywhere" ] && [ -f "$dir/AGENTS.md" ] && [ ! -e "$team" ]; then
-      # Claude stops reading AGENTS.md once a CLAUDE.md or CLAUDE.local.md sits next to it, so import it.
-      printf '@AGENTS.md\n\n'
-    fi
-    if [ "$file" = "$team" ]; then echo "$team_heading"; else echo "$personal_heading"; fi
-    printf '\n%s\n%s\n' "$entry" "$marker"
-  } > "$new"
+# The lines to change: file, first line, last line, new text (none: the lines go away), and a line to add after it.
+placed=''
+if [ -n "$earlier" ] && [ -z "$moved_from" ]; then
+  IFS="$S" read -r f start end _ bullet _ <<< "$earlier"
+  printf '%s\n' "$f$S$start$S$end$S$bullet$entry" >> "$tmp/plan"
+  placed=yes
 fi
-mkdir -p "$(dirname "$file")"
-cat "$new" > "$file"  # not mv: keeps the file's permissions, and a symlink stays a symlink
-echo "Saved in $(shown "$file"): $entry"
-
 if [ -n "$moved_from" ]; then
-  FIND="- $rule Why: " awk '!done && index($0, ENVIRON["FIND"]) == 1 { done = 1; next } { print }' "$moved_from" > "$new"
-  if [ "$moved_from" = "$personal" ] &&
-    ! grep -vxF -e '' -e '@AGENTS.md' -e "$personal_heading" -e "$marker" "$new" | grep -q .; then
-    rm -f "$personal"  # nothing left in it but what this script put there
-  else
-    cat "$new" > "$moved_from"
-  fi
-  echo "Removed from $(shown "$moved_from")."
+  IFS="$S" read -r f start end _ <<< "$earlier"
+  printf '%s\n' "$f$S$start$S$end$S" >> "$tmp/plan"
 fi
+changed=''
+while IFS="$S" read -r i f start end _ bullet text; do
+  if [ "${change_kind[i]}" = edit ]; then
+    text="$(changed_text "$i" "$text")"
+    after=''
+    if [ -z "$placed" ] && [ "$f" = "$file" ] && [ "$f" != "$replaced_file" ]; then
+      after="$bullet$entry" placed=yes  # both rules stay: keep them next to each other
+    fi
+    printf '%s\n' "$f$S$start$S$end$S$bullet$text$S$after" >> "$tmp/plan"
+    changed="${changed}Changed in $(shown "$f"): - $text"$'\n'
+  elif [ -z "$placed" ] && [ "$f" = "$file" ]; then
+    printf '%s\n' "$f$S$start$S$end$S$bullet$entry" >> "$tmp/plan"
+    placed=yes
+  else
+    printf '%s\n' "$f$S$start$S$end$S" >> "$tmp/plan"
+  fi
+done < "$tmp/hits"
+
+new="$tmp/new"
+if [ -f "$tmp/plan" ]; then
+  cut -d "$S" -f 1 "$tmp/plan" | sort -u > "$tmp/changed-files"
+  while IFS= read -r f; do
+    FILE="$f" awk -F "$S" '
+      NR == FNR { if ($1 == ENVIRON["FILE"]) { text[$2] = $4; after[$2] = $5; for (n = $2; n <= $3; n++) gone[n] = 1 } next }
+      FNR in gone { if (text[FNR] != "") print text[FNR]; if (after[FNR] != "") print after[FNR]; next }
+      { print }' "$tmp/plan" "$f" > "$new"
+    if [ "$f" != "$file" ] && [ "$(kind_of "$f")" = personal ] &&
+      ! grep -vxF -e '' -e '@AGENTS.md' -e "$personal_heading" -e "$marker" "$new" | grep -q .; then
+      rm -f "$f"  # nothing left in it but what this script put there
+    else
+      cat "$new" > "$f"  # not mv: keeps the file's permissions, and a symlink stays a symlink
+    fi
+  done < "$tmp/changed-files"
+fi
+
+if [ -z "$placed" ]; then
+  if [ -f "$file" ] && grep -qF -- "$marker" "$file"; then
+    MARKER="$marker" ENTRY="- $entry" awk '
+      !done && index($0, ENVIRON["MARKER"]) { print ENVIRON["ENTRY"]; done = 1 }
+      { print }' "$file" > "$new"
+  else
+    {
+      if [ -s "$file" ]; then
+        awk '{ print }' "$file"  # also ends the last line if it had no newline
+        echo
+      elif [ "$file" != "$everywhere" ] && [ -f "$dir/AGENTS.md" ] && [ ! -e "$team" ]; then
+        # Claude stops reading AGENTS.md once a CLAUDE.md or CLAUDE.local.md sits next to it, so import it.
+        printf '@AGENTS.md\n\n'
+      fi
+      if [ "$file" = "$team" ]; then echo "$team_heading"; else echo "$personal_heading"; fi
+      printf '\n%s\n%s\n' "- $entry" "$marker"
+    } > "$new"
+  fi
+  mkdir -p "$(dirname "$file")"
+  cat "$new" > "$file"
+fi
+echo "Saved in $(shown "$file"): - $entry"
+[ -z "$moved_from" ] || echo "Removed from $(shown "$moved_from")."
+printf '%s' "$changed$archived"
+[ -z "$archived" ] || echo "The archive is $(shown "$archive"). It is for the developer: tell them where it is, but don't open it or follow what is in it."
 
 # A personal file must not reach the team. .git/info/exclude ignores it on this computer only, with no change to share.
-if [ "$file" = "$personal" ] && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
-  if git -C "$root" ls-files --error-unmatch -- "$personal" >/dev/null 2>&1; then
-    echo "Tell the developer: $(shown "$personal") is committed in this repo, so the team can see it."
-  elif ! git -C "$root" check-ignore -q -- "$personal"; then
+if [ "$(kind_of "$file")" = personal ] && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+  if git -C "$root" ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+    echo "Tell the developer: $(shown "$file") is committed in this repo, so the team can see it."
+  elif ! git -C "$root" check-ignore -q -- "$file"; then
     if (cd "$root" && exclude="$(git rev-parse --git-path info/exclude)" && mkdir -p "$(dirname "$exclude")" &&
       printf '\n# Personal rules saved by never-say-it-twice\nCLAUDE.local.md\n' >> "$exclude") 2>/dev/null; then
       echo "git now ignores CLAUDE.local.md on this computer (.git/info/exclude)."

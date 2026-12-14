@@ -1,5 +1,5 @@
 {
-  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file.",
+  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file, once they don't contradict a saved one.",
   "hooks": {
     "SessionStart": [
       {

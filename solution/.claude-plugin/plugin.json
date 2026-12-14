@@ -1,5 +1,5 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "Notices the rules you mention while working with Claude and saves them in the right file, the team's CLAUDE.md or your own, with who said it, when and why."
+  "description": "Notices the rules you mention while working with Claude and saves them in the right file, the team's CLAUDE.md or your own, with who said it, when and why. Asks you what to do when a new rule contradicts a saved one."
 }
