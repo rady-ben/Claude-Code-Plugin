@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# watch-for-changes: notices when the project changed in a way that a saved rule may not have survived: the bug it works
+# around is fixed, the file it names was renamed. Claude Code runs it (see hooks.json). It makes no network or model
+# calls, and changes no file of the project.
+#
+#   watch-for-changes start    a session starts: what changed since the last check, however it was changed
+#   watch-for-changes seen     Claude finished its first reply: what "start" listed counts as checked
+#   watch-for-changes prompt   the developer sent a message: notes which files and folders the rules name
+#   watch-for-changes tool     Claude ran a command: is one of those files or folders gone?
+#
+# It only finds what may matter. Whether a change really ends a rule is for Claude to judge, and what happens to the rule
+# is for the developer to choose (lib/when-the-project-changed.md).
+#
+# What it keeps, in .git/never-say-it-twice/, so on this computer only. Names of commits, files and folders, and the
+# rules that name them; never what is in a file:
+#   checked    the last commits that were checked, newest first, and the files that were gone by then
+#   pending    the same for the check that is going on; it becomes "checked" once Claude has replied, so a session that
+#              was closed at once doesn't lose anything
+#   named      the files and folders that a rule names
+#   asked      the ones that went away during a session: already put to the developer, so not again at the next start
+# Outside git there are no commits to compare: then only "prompt" and "tool" do something, and the folder is in
+# ~/.claude/never-say-it-twice/projects/.
+#
+# A hook must never get in the way: whatever goes wrong here, it says nothing and ends well.
+set -uo pipefail
+trap 'exit 0' EXIT
+exec 2>/dev/null
+mode="${1:-}"
+input="$(cat)"
+here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
+
+cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
+root="$(git rev-parse --show-toplevel || pwd)"
+root="$(cd "$root" && pwd -P)" || exit 0
+[ "$root" != "$(cd "$HOME" && pwd -P)" ] || exit 0  # the home folder is not a project
+cd "$root" || exit 0
+# shellcheck source=../lib/saved-rules.sh
+. "$here/lib/saved-rules.sh"
+if git_dir="$(git rev-parse --absolute-git-dir)"; then state="$git_dir/never-say-it-twice"
+else git_dir='' state="$config/never-say-it-twice/projects/$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"; fi
+
+tmp="$(mktemp -d)" || exit 0
+trap 'rm -rf "$tmp"; exit 0' EXIT
+most=300  # commits looked at
+
+git() { command git -c core.quotePath=false -c log.showSignature=false -c color.ui=false "$@"; }
+
+# The rules of this project. The developer's rules for all projects don't end because of something in this one.
+read_rules() {
+  rule_files | grep -vxF -- "$everywhere" > "$tmp/files"
+  rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ _ text; do
+    printf '%s\n' "$(shown "$f")$S$text"
+  done > "$tmp/rules"
+  [ -s "$tmp/rules" ]
+}
+
+# Shared by the awk programs below. A rule "names" something with a word that looks like code: a path, a file name, an
+# identifier, a ticket number, or anything in backticks.
+words='
+  function tidy(t) {
+    gsub(/^[^A-Za-z0-9#_.@\/]+/, "", t); gsub(/[^A-Za-z0-9_\/]+$/, "", t)
+    sub(/^(\.?\/)+/, "", t); sub(/\/+$/, "", t)
+    return t
+  }
+  function bare(t) {  # a rule without "(Sam, 2026-01-02)" at its end
+    sub(/ \([^()]*, [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)$/, "", t)
+    return t
+  }
+  function is_name(raw, t) {
+    if (t ~ /^#[0-9]+$/) return 1
+    if (length(t) < 3 || t ~ /^[0-9.\/:-]+$/ || t ~ /(CLAUDE(\.local)?|AGENTS)\.md$/) return 0
+    return raw ~ /^[("]*`/ || t ~ /[\/_]/ || t ~ /[A-Za-z0-9]\.[A-Za-z]/ || t ~ /[a-z][A-Z]/ || t ~ /^[A-Z][A-Z0-9]+-[0-9]+$/
+  }
+  function holds(text, name,    at, from, before, after) {  # is name in text, as a whole word? Both in small letters.
+    from = 1
+    while (at = index(substr(text, from), name)) {
+      at += from - 1
+      before = at > 1 ? substr(text, at - 1, 1) : " "; after = substr(text, at + length(name), 1)
+      if (before !~ /[a-z0-9_]/ && after !~ /[a-z0-9_]/) return 1
+      from = at + 1
+    }
+    return 0
+  }
+  function learn(r, rule,    w, n, i, t) {  # by_word: which rules have this word
+    n = split(bare(rule), w, /[[:space:]]+/)
+    for (i = 1; i <= n; i++) {
+      t = tolower(tidy(w[i]))
+      if (length(t) >= 3 && !((r, t) in learned)) { learned[r, t] = 1; by_word[t] = by_word[t] " " r }
+    }
+  }
+  function rules_naming(path, found,    p, stem, all, w, n, i) {  # found: the rules that name this file or folder
+    split("", found); p = tolower(path); all = ""
+    while (1) {
+      if (length(p) >= 3 && (p in by_word)) all = all by_word[p]
+      stem = p
+      if (sub(/\.[a-z0-9]+$/, "", stem) && length(stem) >= 5 && (stem in by_word)) all = all by_word[stem]
+      if (!sub(/^[^\/]*\//, "", p)) break
+    }
+    n = split(all, w, " ")
+    for (i = 1; i <= n; i++) found[w[i]] = 1
+    return n
+  }'
+
+# --- During a session ---------------------------------------------------------------------------------------------
+note_named() {  # the files and folders that are there now and that a rule names
+  read_rules || { rm -f "$state/named"; return; }
+  if [ -n "$git_dir" ]; then git ls-files -co --exclude-standard
+  else find . -maxdepth "$depth" \( "${skip[@]}" \) -prune -o -type f -print | sed 's|^\./||'; fi > "$tmp/paths"
+  awk -F "$S" -v S="$S" "$words"'
+    NR == FNR { learn(FNR, $2); rule[FNR] = $1 ": " $2; next }
+    /(^|\/)(CLAUDE(\.local)?|AGENTS)\.md$/ { next }
+    {
+      for (p = $0; p != ""; ) {
+        if (p in done) break
+        done[p] = 1
+        if (rules_naming(p, found)) for (r in found) print p S rule[r]
+        if (!sub(/\/[^\/]*$/, "", p)) break
+      }
+    }' "$tmp/rules" "$tmp/paths" > "$tmp/named"
+  mkdir -p "$state" && cat "$tmp/named" > "$state/named"
+}
+
+tool() {
+  # A helper agent can not ask the developer: what it moved is found when it hands back to the main conversation.
+  case "$input" in *'"agent_id"'*) return ;; esac
+  if [ -s "$state/named" ]; then
+    while IFS="$S" read -r path rule; do
+      [ -e "$path" ] || [ -L "$path" ] || printf '%s\n' "$path$S$rule"
+    done < "$state/named" > "$tmp/gone"
+    if [ -s "$tmp/gone" ]; then
+      cut -d "$S" -f 1 "$tmp/gone" | sort -u >> "$state/asked"
+      grep -vxF -f "$tmp/gone" "$state/named" > "$tmp/left"
+      cat "$tmp/left" > "$state/named"
+      {
+        echo "never-say-it-twice: files or folders that a saved rule names are no longer where they were."
+        awk -F "$S" '
+          { if (!($2 in gone)) order[++n] = $2; gone[$2] = gone[$2] (gone[$2] ? ", " : "") $1 }
+          END { for (i = 1; i <= n && i <= 10; i++) printf "\n- Rule in %s\n  Gone: %s\n", substr(order[i], 1, 400), substr(gone[order[i]], 1, 300)
+                if (n > 10) print "\n" n - 10 " more rules name something that is gone: check the instruction files." }' "$tmp/gone"
+        printf '\nThis is for after the task: finish it first, then handle these rules as below. If the files are only away for now (another branch, a stash, a step of what you are doing), do nothing.\n\n'
+        cat "$here/lib/when-the-project-changed.md"
+      } | awk '
+        BEGIN { printf "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"" }
+        { gsub(/\\/, "&&"); gsub(/"/, "\\\""); gsub(/\t/, " "); gsub(/[[:cntrl:]]/, " "); printf "%s\\n", $0 }
+        END { print "\"}}" }'
+    fi
+  fi
+  case "$input" in *remember-rule* | *CLAUDE.*) note_named ;; esac  # the rules may have changed
+}
+
+# --- At the start of a session ------------------------------------------------------------------------------------
+gone_with_folders() {  # commit, kind, old path, new path -> old path, new path, commit: what is really gone, folders too
+  local id old new to
+  while IFS="$S" read -r id _ old new; do
+    to="$new"
+    while [ -n "$old" ] && [ ! -e "$old" ]; do
+      printf '%s\n' "$old$S$to$S$id"
+      case "$to" in */*) if [ "${old##*/}" = "${to##*/}" ]; then to="${to%/*}"; else to=''; fi ;; *) to='' ;; esac
+      case "$old" in */*) old="${old%/*}" ;; *) old='' ;; esac
+    done
+  done | awk -F "$S" '!seen[$1]++'
+}
+
+start() {
+  local head base='' tip f day
+  head="$(git rev-parse -q --verify 'HEAD^{commit}')" || return
+  mkdir -p "$state" || return
+
+  # Commits that were checked before. All recent ones count, so that going back and forth between branches, or pulling,
+  # only brings up what is really new.
+  unseen=(HEAD)
+  while IFS="$S" read -r kind tip; do
+    [ "$kind" = commit ] && git cat-file -e "$tip^{commit}" && unseen[${#unseen[@]}]="^$tip"
+  done < <(cat "$state/checked")
+  awk -F "$S" '$1 == "gone" { print $2 }' "$state/checked" > "$tmp/known-gone"
+  asked=0
+  if [ -s "$state/asked" ]; then asked="$(wc -l < "$state/asked")"; cat "$state/asked" >> "$tmp/known-gone"; fi
+
+  # What is not committed yet. A copy of the index, so that a file moved without git counts as moved too; this stores
+  # nothing of what is in the files.
+  cp "$git_dir/index" "$tmp/index"
+  GIT_INDEX_FILE="$tmp/index" git add -N -- .
+  GIT_INDEX_FILE="$tmp/index" git diff --no-ext-diff -M --name-status HEAD > "$tmp/uncommitted"
+
+  {
+    printf '%s\n' "asked$S$((asked))" "commit$S$head"
+    awk -F "$S" -v head="$head" '$1 == "commit" && $2 != head && n++ < 19' "$state/checked"
+    awk -F '\t' -v S="$S" '$1 ~ /^[DR]/ { print "" S $1 S $2 S $3 }' "$tmp/uncommitted" | gone_with_folders |
+      awk -F "$S" -v S="$S" '{ print "gone" S $1 }'
+  } > "$tmp/pending"
+
+  read_rules || return
+  if [ "${#unseen[@]}" = 1 ]; then
+    # The first check in this project: from when the instruction file that was left alone the longest was last changed.
+    while IFS= read -r f; do
+      tip="$(git log -1 --format='%ct %H' -- "$f")"
+      if [ -z "$tip" ]; then
+        day="$(date -r "$f" '+%Y-%m-%d %H:%M:%S %z')"
+        tip="$(git log -1 --format='%ct %H' --before="$day")"
+      fi
+      printf '%s\n' "${tip:-0}"
+    done < "$tmp/files" | sort -n | head -1 > "$tmp/base"
+    base="$(cut -s -d ' ' -f 2 "$tmp/base")"
+    [ -z "$base" ] || unseen[1]="^$base"
+  fi
+
+  # The commits: number, day, name, first line of the message, rest of it. Then the files of each.
+  git log -n "$most" --no-ext-diff --date=short -M --name-status --format=$'\x1e%h\x1f%ad\x1f%an\x1f%s\x1f%b\x1d' "${unseen[@]}" > "$tmp/log"
+  # A file that changed but is not committed counts if it changed after the last check.
+  {
+    printf '\036uncommitted\037\037\037\037\035\n'
+    while IFS=$'\t' read -r kind old new; do
+      case "$kind" in
+        [DR]*) printf '%s\t%s%s\n' "$kind" "$old" "${new:+$'\t'$new}" ;;
+        *)     if [ ! -e "$state/checked" ] || [ "$old" -nt "$state/checked" ]; then printf '%s\t%s\n' "$kind" "$old"; fi ;;
+      esac
+    done < "$tmp/uncommitted"
+  } >> "$tmp/log"
+
+  # One line for each commit, and one for each file in it. A commit with only instruction files in it says nothing new.
+  awk -v S="$S" -v commits="$tmp/commits" -v changed="$tmp/changed" '
+    BEGIN { RS = "\036"; printf "" > commits; printf "" > changed }
+    NR == 1 { next }
+    {
+      cut = index($0, "\035"); about = substr($0, 1, cut - 1); gsub(/[\n\t]+/, " ", about)
+      n = split(substr($0, cut + 1), line, "\n"); split(about, a, S); files = kept = 0
+      for (i = 1; i <= n; i++) {
+        if (split(line[i], c, "\t") < 2) continue
+        files++
+        if (c[2] ~ /(^|\/)(CLAUDE(\.local)?|AGENTS)\.md$/) continue
+        kept++; print a[1] S substr(c[1], 1, 1) S c[2] S c[3] > changed
+      }
+      if (files && !kept) next
+      if (a[1] == "uncommitted" && !kept) next
+      print about > commits
+    }' "$tmp/log"
+  [ -s "$tmp/commits" ] || return
+
+  # Files that are gone or moved, and the folders that went with them.
+  awk -F "$S" '($2 == "D" || $2 == "R") && !seen[$3]++' "$tmp/changed" | gone_with_folders > "$tmp/all-gone"
+  awk -F "$S" 'FILENAME ~ /known-gone$/ { known[$0] = 1; next } !($1 in known)' "$tmp/known-gone" "$tmp/all-gone" > "$tmp/gone"
+
+  # The changed lines, only to see which names from the rules are in them.
+  {
+    git log -n "$most" --no-ext-diff --no-textconv -p -U0 --format=$'\x1e%h' "${unseen[@]}"
+    printf '\036uncommitted\n'
+    GIT_INDEX_FILE="$tmp/index" git diff --no-ext-diff --no-textconv -U0 HEAD
+  } | head -c 2000000 > "$tmp/patch"
+
+  total="$(git rev-list --count "${unseen[@]}")"
+  LC_ALL=C awk -F "$S" -v S="$S" -v total="${total:-0}" -v most="$most" "$words"'
+    function short(t, max) {  # cut between letters, never inside one
+      if (length(t) <= max) return t
+      t = substr(t, 1, max); sub(/[\300-\377]?[\200-\277]*$/, "", t)
+      return t "..."
+    }
+    function label(c) { return id[c] == "uncommitted" ? "not committed yet" : "commit " id[c] " (" who[c] ", " day[c] "): \"" short(subject[c], 100) "\"" }
+    function add(list, t) { return list (list ? ", " : "") t }
+    BEGIN {
+      n = split("about after again also always because been before both code could does doesn done down each every file files first fixed fixes from give given have here into just keep last like line lines make more most must need never only other over project remove removed rule rules same should since some such than that their them then there these they this those through ticket under until update updated used uses using very want what when where which while will with without work would your added adding adds change changed changes merge merged pull request branch commit committed", w, " ")
+      for (i = 1; i <= n; i++) stop[w[i]] = 1
+    }
+    function key(t,    w, n, i, best) {  # the longest plain word in a name, to find it fast
+      n = split(t, w, /[^a-z0-9_]+/)
+      for (i = 1; i <= n; i++) if (length(w[i]) > length(best)) best = w[i]
+      return best
+    }
+    function names_in(line, found,    w, n, i, c, m, j, tried) {  # found: the names from the rules that are in this text
+      split("", found); n = split(line, w, /[^a-z0-9_]+/)
+      for (i = 1; i <= n; i++) if ((w[i] in by_key) && !(w[i] in tried)) {
+        tried[w[i]] = 1; m = split(by_key[w[i]], c, S)
+        for (j = 2; j <= m; j++) if (holds(line, c[j])) found[c[j]] = 1
+      }
+    }
+    FILENAME ~ /\/rules$/ {
+      r = ++rules; file[r] = $1; text[r] = $2; learn(r, $2)
+      n = split(bare($2), w, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        t = tidy(w[i])
+        if (!is_name(w[i], t) || ((r, tolower(t)) in named)) continue
+        named[r, tolower(t)] = 1; name[r, ++names[r]] = tolower(t)
+        if (!(tolower(t) in written)) { k = key(tolower(t)); by_key[k] = by_key[k] S tolower(t) }
+        written[tolower(t)] = t
+      }
+      n = split(tolower(bare($2)), w, /[^a-z0-9]+/)
+      for (i = 1; i <= n; i++) if (length(w[i]) >= 4 && !(w[i] in stop) && !((r, w[i]) in word)) { word[r, w[i]] = 1; with_word[w[i]] = with_word[w[i]] " " r }
+      next
+    }
+    FILENAME ~ /\/commits$/ { c = ++commits; id[c] = $1; day[c] = $2; who[c] = $3; subject[c] = $4; number[$1] = c
+      message = tolower($4 " " $5); names_in(message, found); for (t in found) told[c, t] = 1
+      split("", counted); n = split(message, w, /[^a-z0-9]+/)
+      for (i = 1; i <= n; i++) if ((w[i] in with_word) && !(w[i] in counted)) {
+        counted[w[i]] = 1; m = split(with_word[w[i]], u, " ")
+        for (j = 1; j <= m; j++) { both[c, u[j]]++; which[c, u[j]] = which[c, u[j]] " " w[i] }
+      }
+      next
+    }
+    FILENAME ~ /\/changed$/ {
+      if (!($1 in number)) next
+      c = number[$1]; p = $4 != "" ? $4 : $3; rules_naming(p, found)
+      for (r in found) if (!((c, r) in path)) path[c, r] = ($2 == "D" ? "removes " : "changes ") p
+      next
+    }
+    FILENAME ~ /\/gone$/ {
+      g = ++gones; gone[g] = $1; to[g] = $2; in_commit[g] = number[$3]; moved[$1] = $2
+      rules_naming($1, found); for (r in found) if (++lost[r] <= 4) lost_at[r, lost[r]] = g
+      next
+    }
+    FILENAME ~ /\/patch$/ {
+      if (/^\036/) { now = number[substr($0, 2)]; next }
+      if (/^(diff|index|---|\+\+\+) /) {
+        if (/^diff /) ours = /(CLAUDE(\.local)?|AGENTS)\.md$/
+        if (/^\+\+\+ b\// || /^--- a\//) in_file = substr($0, 7)
+        next
+      }
+      if (!now || ours || !/^[-+@]/) next
+      names_in(tolower($0), found)
+      for (t in found) if (t !~ /^#/ && !((now, t) in touched)) touched[now, t] = in_file
+    }
+    END {
+      for (r = 1; r <= rules; r++) {
+        hits = ""; n = 0; split("", done)
+        for (j = 1; j <= lost[r] && j <= 4; j++) {
+          g = lost_at[r, j]; at = to[g]; for (i = 0; i < 20 && (at in moved); i++) at = moved[at]
+          hits = hits "\n  - " gone[g] (at != "" ? " is now " at : " is gone") ", " label(in_commit[g]); n++; done[in_commit[g]] = 1
+        }
+        for (strong = 1; strong >= 0; strong--) for (c = 1; c <= commits; c++) {
+          if (n >= 4) break
+          if (c in done) continue
+          why = ""
+          if (strong) {
+            for (i = 1; i <= names[r]; i++) {
+              t = name[r, i]
+              if ((c, t) in told) why = add(why, "its message names " written[t])
+              if ((c, t) in touched) why = add(why, "it changes lines with " written[t] " in " touched[c, t])
+            }
+            if ((c, r) in path) why = add(why, "it " path[c, r])
+          } else if (both[c, r] >= 2) why = "its message has the words" which[c, r]
+          if (why != "") { hits = hits "\n  - " label(c) ": " short(why, 160); n++; done[c] = 1 }
+        }
+        if (hits == "") continue
+        for (c in done) shown_above[c] = 1
+        part = "\n- Rule in " file[r] ": " short(text[r], 300) hits
+        if (length(related part) > 4200) { left_out++; continue }
+        related = related part
+      }
+      for (c = 1; c <= commits; c++) if (id[c] != "uncommitted" && !(c in shown_above)) {
+        part = "\n- " id[c] " (" who[c] ", " day[c] "): " short(subject[c], 100)
+        if (length(others part) > 1600) { more = 1; break }
+        others = others part
+      }
+      for (g = 1; g <= gones; g++) if (!(in_commit[g] in shown_above)) {
+        at = to[g]; for (i = 0; i < 20 && (at in moved); i++) at = moved[at]
+        part = "\n- " gone[g] (at != "" ? " is now " at : " is gone")
+        if (length(away part) > 700) { more = 1; break }
+        away = away part
+      }
+      if (related others away == "") exit
+      print "never-say-it-twice: the project changed since its rules were last checked."
+      if (related != "") print "\nThese changes may matter for these rules:" related
+      if (left_out) print "\n" left_out " more rules may be affected: compare the instruction files with the commits."
+      if (others != "") print "\nOther new commits, to compare with the rules you know:" others
+      if (away != "") print "\nOther files and folders that moved or went away:" away
+      if (more || total > most) print "\nThere are " total " new commits in all" (total > most ? ", of which only the last " most " were looked at" : "") "; git log shows the rest."
+    }' "$tmp/rules" "$tmp/commits" "$tmp/changed" "$tmp/gone" "$tmp/patch" > "$tmp/report"
+  [ -s "$tmp/report" ] || return
+  cat "$tmp/report"
+  printf '\nThis is for now: handle these rules as below at the start of your first reply, before the task, because the task may depend on them.\n\n'
+  cat "$here/lib/when-the-project-changed.md"
+}
+
+seen() {
+  [ -f "$state/pending" ] || return
+  # What went away during earlier sessions is in "pending" too by now; what went away in this one stays for the next start.
+  asked="$(awk -F "$S" '$1 == "asked" { print $2 }' "$state/pending")"
+  if [ -f "$state/asked" ]; then
+    tail -n "+$((${asked:-0} + 1))" "$state/asked" > "$tmp/asked"
+    cat "$tmp/asked" > "$state/asked"
+  fi
+  mv -f "$state/pending" "$state/checked"  # keeps its time: what changed after the session started is still new
+}
+
+case "$mode" in
+  start)
+    [ -z "$git_dir" ] || start
+    [ ! -s "$tmp/pending" ] || cat "$tmp/pending" > "$state/pending"  # last: if this is cut short, the next start does it again
+    note_named ;;
+  seen)   seen ;;
+  prompt) note_named ;;
+  tool)   tool ;;
+esac

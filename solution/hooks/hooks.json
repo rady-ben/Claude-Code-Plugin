@@ -1,17 +1,34 @@
 {
-  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file, of the project or of one module, with when they end, once they don't contradict a saved one.",
+  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file, of the project or of one module, with when they end, once they don't contradict a saved one. Compares the project with the saved rules when a session starts and when Claude moves or deletes something, and has Claude ask what to do with a rule that no longer fits.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-rules.md\"" }
+          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-rules.md\"" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" start", "timeout": 60 }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/reminder.md\"" }
+          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/reminder.md\"" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" prompt", "timeout": 20 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Agent|Task|mcp__.*",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" tool", "timeout": 20 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" seen", "timeout": 20 }
         ]
       }
     ]

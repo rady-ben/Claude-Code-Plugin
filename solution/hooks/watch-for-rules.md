@@ -70,7 +70,11 @@ Some rules end: the developer says so ("until the redesign is merged"), or the r
 - It ends with work going on in this project (a redesign, a migration, a refactoring, a feature, a bug to fix): say in `until` what has to happen, and give the number of its pull request, issue or ticket in `ticket`, so a later session can look up whether it is done. If the developer didn't give a number, write `ticket: ?`: the command tells you to ask whether there is one. Not for an end that isn't work on the project, such as a date, a season or an audit.
 - No sign of an end, as for most rules: leave `until` out and don't ask. That things may change one day is not an end.
 
-Following them: once the `Until:` of a saved rule has passed, the rule no longer holds. Don't follow it, say so in one line and offer to remove it. For an event, look in the project (git log, files), and look up its `Ticket:` there or with a tool you have for it, such as `gh`. If you can't tell, the rule still holds.
+Following them: once the `Until:` of a saved rule has passed, the rule no longer holds. Don't follow it, say so in one line and offer to archive it. For an event, look in the project (git log, files), and look up its `Ticket:` there or with a tool you have for it, such as `gh`. If you can't tell, the rule still holds.
+
+## When the project changes
+
+A rule can outlive its reason: the bug it works around gets fixed, the file it names is renamed. The plugin compares the project with the rules when a session starts and when you move or delete something, and tells you which rules may be affected and what to ask. If you notice one yourself, also ask: archive it, update it or keep it. Never change or remove it without their answer. To archive a rule, run `remember-rule` with only `ended:` and words from that rule, and `ended-why:` with what ended it. To reword one: `old:` with words from it, and `old-rule:` with the new wording.
 
 ## Who the rule is for
 

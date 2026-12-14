@@ -314,6 +314,35 @@ run "rule: Use the new form" "scope: team" "why: faster" "contradicts: old form"
 save "rule: Use the new form" "scope: team" "why: faster" "applies: only in web" "old: old form" "old-applies: everywhere except web"
 has CLAUDE.md "Use the old form. Applies: everywhere except web. Until: the redesign is merged. Ticket: PR #42. Why: conflicts. (Julia, "
 
+# --- A saved rule that ends or changes, without a new one ---
+start "ended: the rule leaves the file and goes to the archive with the reason, without a comparison"
+printf -- '- First.\n- Never call /api/login. Why: it has a bug. (Julia, 2026-01-02)\n- Last.\n' > CLAUDE.md
+run "ended: Never call /api/login" "ended-why: the bug is fixed in 1a2b3c"
+says "Moved to the archive, from CLAUDE.md: the rule that ended"; not_says "Saved in"; not_says "Not said yet"
+hasnt CLAUDE.md "api/login"; has CLAUDE.md "- First."; has CLAUDE.md "- Last."; [ ! -e CLAUDE.local.md ] && ok || bad "no new file expected"
+has "$archive" "Old rule: Never call /api/login. Why: it has a bug. (Julia, 2026-01-02)"; has "$archive" "Ended: the bug is fixed in 1a2b3c."; has "$archive" "Was in: "
+
+start "a new wording alone: compared with the others first, and the reason stays"
+printf -- '- Data in ProductList.json is valid JSON. Why: the import. (Julia, 2026-01-02)\n- Last.\n' > CLAUDE.md
+run "old: ProductList.json" "old-rule: Data in Products.json is valid JSON"; says "compare the new wording"; not_says "New rule"; has CLAUDE.md "ProductList"
+save "old: ProductList.json" "old-rule: Data in Products.json is valid JSON"
+has CLAUDE.md "- Data in Products.json is valid JSON. Why: the import. (Julia, 2026-01-02)"; hasnt CLAUDE.md "ProductList"; not_says "Saved in"; [ ! -e CLAUDE.local.md ] && ok || bad "no new file expected"
+
+start "a new end or folder alone needs no comparison, and one command can do several"
+mkdir web; printf -- '- Use A. Until: x. Why: y. (Julia, 2026-01-02)\n- Use B.\n- Use C.\n' > CLAUDE.md
+run "old: Use A" "old-until: the launch" "ended: Use B" "old: Use C" "old-folder: web"
+has CLAUDE.md "- Use A. Until: the launch. Why: y. (Julia, 2026-01-02)"; hasnt CLAUDE.md "Use B"; has web/CLAUDE.md "- Use C"; has "$archive" "Ended: no reason given."
+
+start "ended together with a new rule, and what doesn't go together"
+printf -- '- Use A.\n' > CLAUDE.md; cp CLAUDE.md before
+run "ended-why: x"; says "goes after the ended:"
+run "replaces: Use A"; says "need the rule: line"
+run "ended: Use A" "why: x"; says "there is no rule: line"
+run "scope: team"; says "the rule: line is missing"
+run "ended: Use A" "ended-why: the token is abc123"; says "secret"
+cmp -s CLAUDE.md before && ok || bad "CLAUDE.md changed"
+save "rule: Use D" "scope: team" "why: z" "ended: Use A"; has CLAUDE.md "- Use D."; hasnt CLAUDE.md "Use A"
+
 # --- Finding the saved rule ---
 start "unclear words change nothing"
 printf -- '- Use npm in web.\n- Use npm in api.\n- Parent:\n  - child one\n' > CLAUDE.md; cp CLAUDE.md before

@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Tests for solution/hooks/watch-for-changes. Run: tests/watch-for-changes
+# Each case gets its own throwaway project and its own fake ~/.claude, so nothing of yours is touched.
+set -uo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+hook="$here/solution/hooks/watch-for-changes" cmd="$here/solution/bin/remember-rule"
+top="$(mktemp -d)"
+trap 'rm -rf "$top"' EXIT
+passed=0 failed=0 n=0 out=''
+
+start() {  # start "what this case shows": a fresh project with a few rules, checked once
+  n=$((n + 1)) name="$1"
+  export HOME="$top/$n/home" CLAUDE_CONFIG_DIR="$top/$n/home/.claude" CLAUDE_PROJECT_DIR="$top/$n/shop"
+  mkdir -p "$CLAUDE_CONFIG_DIR" "$CLAUDE_PROJECT_DIR/src/payments" "$CLAUDE_PROJECT_DIR/src/lib"
+  cd "$CLAUDE_PROJECT_DIR" || exit 1
+  git init -q -b main . && git config user.name Sam && git config user.email sam@example.com
+  printf '[{"id": 1},\n{"id": 2},\n{"id": 3}]\n' > ProductList.json
+  printf 'export function pay() {\n  return 1;\n}\n' > src/payments/pay.js
+  printf 'export function login() {\n  return call("/api/internal/login");\n}\n' > src/lib/login.js
+  echo footer > footer.txt
+  {
+    printf '# Shop\n\nData inside the "ProductList.json" should be valid JSON.\n\n'
+    printf -- '- Never call the API "/api/internal/login". Why: it has a bug. (Sam, 2026-01-02)\n'
+    printf -- '- Leave src/payments alone. Until: the checkout redesign is merged. Ticket: PR #42. Why: conflicts. (Sam, 2026-01-02)\n'
+    printf -- '- Short answers.\n'
+  } > CLAUDE.md
+  git add -A && git commit -qm "First version"
+  session
+}
+hook() { out="$(printf '%s' "${2:-{\}}" | "$hook" "$1" 2>&1)"; code=$?; }  # hook MODE [JSON]
+session() { hook start; local said="$out"; hook prompt; hook seen; out="$said"; }  # a session with one message
+bash_ran() { hook tool "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"${1:-ls}\"}}"; }
+commit() { git add -A && git commit -q --allow-empty -m "$1"; }
+ok() { passed=$((passed + 1)); }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s: %s\n' "$name" "$1"; printf '%s\n' "$out" | sed 's/^/        /' | head -30; }
+says() { case "$out" in *"$1"*) ok ;; *) bad "should say '$1'" ;; esac; }
+not_says() { case "$out" in *"$1"*) bad "should not say '$1'" ;; *) ok ;; esac; }
+silent() { if [ -z "$out" ]; then ok; else bad "should say nothing"; fi; }
+
+# --- At the start of a session ---
+start "nothing changed: nothing is said"
+session; silent
+
+start "a commit that fixes what a rule works around is put next to that rule"
+echo x >> footer.txt; commit "API /api/internal/login bug is fixed"; session
+says 'Rule in CLAUDE.md: Never call the API "/api/internal/login"'; says '"API /api/internal/login bug is fixed": its message names api/internal/login'
+says "ended: words from the saved rule"; not_says "Rule in CLAUDE.md: Leave"; not_says "Short answers"
+session; silent
+
+start "a merge with the ticket of a rule, another number is not that ticket"
+commit "Merge pull request #421 from sam/footer"; session; not_says "its message names #42"
+commit "Merge pull request #42 from sam/checkout"; session; says "Leave src/payments alone"; says "its message names #42"
+
+start "the same words without a name: 'the checkout redesign'"
+commit "Finish the redesign of the checkout"; session; says "its message has the words redesign checkout"
+
+start "the code changes, whatever the commit message says"
+printf 'export function login() {\n  return call("/api/internal/login", { safe: true });\n}\n' > src/lib/login.js; commit "wip"; session
+says "it changes lines with api/internal/login in src/lib/login.js"; not_says "safe: true"
+
+start "a file renamed in a commit"
+git mv ProductList.json Products.json; commit "wip"; session
+says 'Rule in CLAUDE.md: Data inside the "ProductList.json"'; says "ProductList.json is now Products.json, commit "; session; silent
+
+start "a file renamed outside git, not committed; and not again once it is committed"
+mv ProductList.json Products.json; session; says "ProductList.json is now Products.json, not committed yet"
+session; silent
+commit "wip"; session; not_says "ProductList.json is now"
+git status --short | grep -q . && bad "the repo should be as it was" || ok
+
+start "a folder that moved, a file that moved twice, and one that is gone"
+mkdir lib2; mv src/payments src/billing; git add -A; git commit -qm one; git mv ProductList.json A.json; git commit -qm two; git mv A.json B.json; git commit -qm three; session
+says "src/payments is now src/billing"; says "ProductList.json is now B.json"
+start "a deleted file"
+rm ProductList.json; session; says "ProductList.json is gone"
+
+start "a change Claude's first reply never came for is not lost"
+commit "API /api/internal/login bug is fixed"; hook start; says "login bug is fixed"; hook start; says "login bug is fixed"; hook seen; hook start; silent
+
+start "what changes while the session is open comes up at the next start"
+hook start; commit "API /api/internal/login bug is fixed"; hook seen; hook start; says "login bug is fixed"
+
+start "going to another branch and back brings up nothing old, a merge and a pull bring up what is new"
+git checkout -q -b work; commit "API /api/internal/login bug is fixed"; session; says "login bug is fixed"
+git checkout -q main; session; silent
+git checkout -q work; session; silent
+git checkout -q main; git merge -q --no-ff -m "Merge work" work; session; not_says "login bug is fixed"
+git clone -q . ../clone; (cd ../clone && git config user.name Julia && git config user.email j@example.com && git mv ProductList.json List.json && git commit -qm "Shorter name")
+git pull -q ../clone main; session; says "ProductList.json is now List.json"; says "(Julia, "
+
+start "other commits are listed for Claude to judge, ones with only instruction files aren't"
+echo x >> footer.txt; commit "Nouveau pied de page"; printf -- '- Never use emojis.\n' >> CLAUDE.md; commit "Rule about emojis"; session
+says "Other new commits"; says "Nouveau pied de page"; not_says "Rule about emojis"
+
+start "the first time: from the last change of the instruction file"
+rm -rf .git/never-say-it-twice; session; silent
+rm -rf .git/never-say-it-twice; echo x >> footer.txt; commit "API /api/internal/login bug is fixed"; session; says "login bug is fixed"; not_says "First version"
+
+start "no rules, no commits, no git: silent"
+git rm -q CLAUDE.md; commit "API /api/internal/login bug is fixed"; session; silent
+rm -rf .git; git init -q .; session; silent; rm -rf .git; session; silent; [ "$code" = 0 ] && ok || bad "exit code $code"
+
+start "a rule in a module's file and a personal rule count too, one for all projects doesn't"
+printf -- '- Never edit ProductList.json by hand.\n' > src/lib/CLAUDE.md; printf -- '- Explain ProductList.json to me.\n' > CLAUDE.local.md; printf -- '- Love ProductList.json.\n' > "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+git mv ProductList.json Products.json; commit "wip"; session; says "Rule in src/lib/CLAUDE.md"; says "Rule in CLAUDE.local.md"; not_says "Love"
+
+start "many changes: the text stays under 10,000 characters, or Claude Code cuts it"
+for i in $(seq 1 60); do printf -- '- Rule %s about ProductList.json: %s\n' "$i" "$(printf 'été long %.0s' $(seq 1 40))" >> CLAUDE.md; done; git add -A; git commit -qm rules
+for i in $(seq 1 60); do git commit -q --allow-empty -m "Change $i $(printf 'of something %.0s' $(seq 1 20))"; done
+git mv ProductList.json Products.json; commit "API /api/internal/login bug is fixed"; session
+[ "${#out}" -lt 10000 ] && ok || bad "it has ${#out}"; says "more rules may be affected"; says "git log shows the rest"; says "ended: words"
+printf '%s' "$out" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok || bad "a letter was cut in half"
+
+start "what it keeps holds nothing of what is in the files"
+echo 'TOKEN=hunter2secret' > .env; echo 'hunter2secret' >> src/lib/login.js; session; says_nothing="$(grep -r hunter2secret .git/never-say-it-twice; git cat-file --batch-all-objects --batch 2>/dev/null | grep -a hunter2secret)"; not_says hunter2secret
+[ -z "$says_nothing" ] && ok || bad "a secret was kept"
+
+# --- During a session ---
+start "Claude moves a file that a rule names: told at once, once, as valid JSON"
+hook start; hook prompt; bash_ran ls; silent
+mv ProductList.json Products.json; bash_ran "mv ProductList.json Products.json"
+says '"hookEventName":"PostToolUse"'; says 'Rule in CLAUDE.md: Data inside the \"ProductList.json\"'; says "Gone: ProductList.json"; says "after the task"
+printf '%s' "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && ok || bad "not valid JSON"
+bash_ran ls; silent; hook seen
+commit "wip"; session; not_says "ProductList.json is now"
+
+start "a folder, also when a helper agent moves it"
+hook start; hook prompt; mv src/payments src/billing
+hook tool '{"agent_id":"a1","tool_name":"Bash"}'; silent
+hook tool '{"tool_name":"Agent"}'; says "Gone: src/payments"; not_says "ProductList"
+
+start "a file no rule names: nothing is said"
+hook start; hook prompt; rm footer.txt; bash_ran "rm footer.txt"; silent
+
+start "a rule saved in this session counts at once"
+hook start; hook prompt; printf 'rule: Keep footer.txt short.\nscope: team\nwhy: x\n' > ../rule; number="$("$cmd" < ../rule | sed -n 's/.*one more line, checked: //p')"
+{ cat ../rule; echo "checked: $number"; } | "$cmd" > /dev/null; bash_ran "remember-rule <<RULE"; rm footer.txt; bash_ran "rm footer.txt"; says "Keep footer.txt short."
+
+start "outside git it still works during a session"
+rm -rf .git; hook start; silent; hook prompt; mv ProductList.json P.json; bash_ran mv; says "Gone: ProductList.json"; [ ! -e .git ] && ok || bad "no .git expected"
+
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]
