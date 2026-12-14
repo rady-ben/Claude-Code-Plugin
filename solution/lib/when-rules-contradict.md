@@ -10,7 +10,7 @@ Nothing is saved until the developer has chosen. Do these steps now, before the 
 
 ## Replace
 
-`replaces` holds words from the old rule. Without `scope`, the new rule goes in the file the old one was in. A developer's own rule can't replace a team rule: if they choose Replace there, the new rule becomes the team's (`scope: team`).
+`replaces` holds words from the old rule. Keep the `folder` and `scope` you had for the new rule; without them, it goes in the file the old one was in. A developer's own rule can't replace a team rule: if they choose Replace there, the new rule becomes the team's (`scope: team`).
 
     rule: Install packages with pnpm, never npm.
     replaces: Install packages with npm
@@ -25,10 +25,13 @@ Run nothing, follow the old rule, and don't bring the new one up again.
 Suggest a split that leaves no situation where both hold, based on what you know of the project: by files or folders, by period (a date or an event), or team and personal. Ask with a second menu that quotes both rules as they would read, with "Use this split" first and another sensible split if there is one. They can type their own instead. If theirs still overlaps, say where and ask again.
 
     rule: Install packages with pnpm, never npm.
+    folder: .
     applies: everywhere except packages/legacy
     old: Install packages with npm
-    old-applies: only in packages/legacy
+    old-folder: packages/legacy
     checked: (the number below)
+
+A rule that from now on holds in one folder moves to that folder's file: `old-folder` for the old rule, `folder` for the new one. The rule for the rest of the project says which folder it leaves out, with `applies` or `old-applies`. A split by period or by files uses `applies` and `old-applies` for both.
 
 For team and personal, the team's line doesn't name the developer: `applies: only to me, instead of the team rule` with `scope: personal`, and `old-applies: to everyone without a rule of their own in CLAUDE.local.md`.
 

@@ -152,13 +152,107 @@ says "compare again"; says "becomes: Publish with npm."; has CLAUDE.md "Use npm.
 save "rule: Use pnpm" "scope: team" "old: Use npm" "old-rule: Publish with npm"
 has CLAUDE.md "- Publish with npm. Why: habit. (Sam, "; has CLAUDE.md "- Use pnpm."; hasnt CLAUDE.md "Use npm"
 
+# --- The whole project or one module ---
+modules() { mkdir -p src/database src/auth web; }  # folders for the cases below
+
+start "a rule for one module goes in that module's folder, one for the whole project in the top folder"
+modules
+run "rule: Never edit a merged migration" "folder: src/database" "scope: team" "why: servers already ran it"
+says "Saved in src/database/CLAUDE.md"; not_says "Not said yet"; [ ! -e CLAUDE.md ] && ok || bad "nothing belongs in the top folder"
+save "rule: Use pnpm" "folder: ." "scope: team" "why: CI"
+says "Saved in CLAUDE.md"; not_says "Not said yet"; hasnt src/database/CLAUDE.md pnpm
+
+start "a personal rule for one module stays out of git there too"
+modules; printf '/CLAUDE.local.md\n' > .gitignore
+run "rule: Explain the SQL to me" "folder: src/database" "scope: personal" "why: learning"
+has src/database/CLAUDE.local.md "Explain the SQL"; git check-ignore -q src/database/CLAUDE.local.md && ok || bad "should be ignored"
+
+start "place not said: the rule waits in the top folder, Claude is told to ask, and the answer moves it"
+modules
+run "rule: Validate every input" "scope: team" "why: an old bug"
+says "Saved in CLAUDE.md"; says "whole project or only for one module"; not_says "whole team or only for them"
+run "rule: Validate every input" "folder: src/auth"
+says "Saved in src/auth/CLAUDE.md"; says "Removed from CLAUDE.md"; not_says "Not said yet"; [ ! -e CLAUDE.md ] && ok || bad "empty CLAUDE.md should go"
+has src/auth/CLAUDE.md "- Validate every input. Why: an old bug. (Sam, "
+
+start "place, scope and reason all unknown: asked together, answered together"
+modules
+run "rule: Validate every input"; says "one module"; says "whole team or only for them"; says "why it matters"
+run "rule: Validate every input" "folder: src/auth" "scope: team" "why: an old bug"
+has src/auth/CLAUDE.md "Why: an old bug."; [ ! -e CLAUDE.local.md ] && ok || bad "should have moved"
+
+start "the answer is the whole project: the rule stays and isn't asked about again"
+modules
+run "rule: Validate every input" "scope: team" "why: x"; run "rule: Validate every input" "folder: ."; says "Already in CLAUDE.md"
+
+start "a project without folders has no modules to ask about"
+run "rule: Use pnpm" "scope: team" "why: CI"; not_says "one module"
+
+start "a later reason finds the rule in its module without folder:"
+modules
+run "rule: Use snake_case" "folder: src/database" "scope: team"; run "rule: Use snake_case" "why: SQL style"
+has src/database/CLAUDE.md "- Use snake_case. Why: SQL style."; [ ! -e CLAUDE.md ] && ok || bad "no copy in the top folder"
+
+start "a handwritten CLAUDE.md is never removed, and the team rule of someone else is not moved"
+modules; printf -- '- Validate every input. Why: x. (Julia, 2026-01-02)\n' > CLAUDE.md
+run "rule: Validate every input" "folder: src/auth" "scope: team"
+says "said by someone else"; has CLAUDE.md Validate; [ ! -e src/auth/CLAUDE.md ] && ok || bad "should not be saved"
+printf -- '- Validate every input. Why: x. (Sam, 2026-01-02)\n' > CLAUDE.md
+run "rule: Validate every input" "folder: src/auth" "scope: team"
+[ -e CLAUDE.md ] && ok || bad "a file of the developer's own should stay"; hasnt CLAUDE.md Validate
+
+start "the same rule in two modules: each keeps its copy"
+modules
+run "rule: Use snake_case" "folder: src/database" "scope: team" "why: x"
+save "rule: Use snake_case" "folder: src/auth" "scope: team" "why: y"
+has src/database/CLAUDE.md "Use snake_case"; has src/auth/CLAUDE.md "Use snake_case"
+run "rule: Use snake_case" "why: z"; says "more than one folder"
+
+start "from one module to the whole project: compared again, then moved"
+modules
+run "rule: Use snake_case" "folder: src/database" "scope: team" "why: x"; printf -- '- Use camelCase.\n' > web/CLAUDE.md
+run "rule: Use snake_case" "folder: ."; says "Not saved yet"; says "for the whole project"; says "Use camelCase"
+save "rule: Use snake_case" "folder: ."; has CLAUDE.md "Use snake_case"; [ ! -e src/database/CLAUDE.md ] && ok || bad "should have moved"
+
+start "the folder can be written in other ways, and a wrong one gets a hint"
+modules
+run "rule: A" "folder: /src/database/" "scope: team" "why: x"; says "Saved in src/database/CLAUDE.md"
+if [ -d SRC ]; then run "rule: C" "folder: src/Database" "scope: team" "why: x" "checked: 1"; says "src/database/CLAUDE.md:"; not_says "src/Database"; fi  # only on disks that ignore capitals
+run "rule: B" "folder: database" "scope: team"; says "Folders with that name: src/database"; says "folder: ."
+run "rule: B" "folder: ../.." "scope: team"; says "outside this project"
+run "rule: B" "folder: src/auth" "scope: everywhere"; says "can't be about one folder"
+
+start "an AGENTS.md in the module keeps being read"
+modules; printf -- '- Old.\n' > src/auth/AGENTS.md
+save "rule: Validate" "folder: src/auth" "scope: team" "why: x"; has src/auth/CLAUDE.md "@AGENTS.md"; hasnt src/auth/CLAUDE.md "Old"
+
+start "scope both by module: the old rule moves to its folder"
+modules; printf -- '- Use npm. Why: habit. (Julia, 2026-01-02)\n- Keep.\n' > CLAUDE.md
+save "rule: Use pnpm" "folder: ." "scope: team" "why: CI" "applies: everywhere except web" "old: Use npm" "old-folder: web"
+has web/CLAUDE.md "- Use npm. Why: habit. (Julia, 2026-01-02)"; hasnt CLAUDE.md "Use npm"; has CLAUDE.md "- Use pnpm. Applies: everywhere except web."
+says "Moved from CLAUDE.md to web/CLAUDE.md"; has CLAUDE.md "- Keep."
+
+start "scope both by module: the new rule goes in its folder, the old one says where it doesn't hold"
+modules; printf -- '- Use npm.\n' > CLAUDE.md
+save "rule: Use pnpm" "folder: web" "scope: team" "why: CI" "old: Use npm" "old-applies: everywhere except web"
+has web/CLAUDE.md "- Use pnpm. Why: CI."; has CLAUDE.md "- Use npm. Applies: everywhere except web."
+
+start "replace: a rule takes the place of one in a module, unless the folder says otherwise"
+modules; printf -- '- Use npm.\n- Keep.\n' > web/CLAUDE.md
+save "rule: Use pnpm" "scope: team" "why: CI" "replaces: Use npm"; has web/CLAUDE.md "- Use pnpm."; not_says "one module"
+save "rule: Use bun" "folder: ." "scope: team" "why: speed" "replaces: Use pnpm"; has CLAUDE.md "- Use bun."; hasnt web/CLAUDE.md "pnpm"
+
+start "a value from the .env of another module is refused too"
+modules; printf 'DB_PASSWORD=correcthorse\n' > src/database/.env
+run "rule: Log in with correcthorse" "folder: web" "scope: team"; says "secret"; [ ! -e web/CLAUDE.md ] && ok || bad "should not be saved"
+
 # --- Finding the saved rule ---
 start "unclear words change nothing"
 printf -- '- Use npm in web.\n- Use npm in api.\n- Parent:\n  - child one\n' > CLAUDE.md; cp CLAUDE.md before
 run "rule: Use pnpm" "replaces: Use npm"; says "matches 2 saved rules"
 run "rule: Use pnpm" "replaces: nothing like it"; says "no saved rule has"
 run "rule: Use pnpm" "replaces: Parent"; says "more points under it"
-run "rule: Use pnpm" "old: Use npm in web"; says "needs old-applies"
+run "rule: Use pnpm" "old: Use npm in web"; says "needs old-folder:, old-applies:"
 run "rule: Use pnpm" "replaces: npm in web" "old: Use npm in web" "old-rule: x"; says "point at the same"
 cmp -s CLAUDE.md before && ok || bad "CLAUDE.md changed"
 
