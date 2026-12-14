@@ -21,38 +21,12 @@
 # Outside git there are no commits to compare: then only "prompt" and "tool" do something, and the folder is in
 # ~/.claude/never-say-it-twice/projects/.
 #
-# A hook must never get in the way: whatever goes wrong here, it says nothing and ends well.
-set -uo pipefail
-trap 'exit 0' EXIT
-exec 2>/dev/null
+# What happens to the commands in package.json, Makefile and the like is for watch-for-commands.
 mode="${1:-}"
-input="$(cat)"
 here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
-
-cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
-root="$(git rev-parse --show-toplevel || pwd)"
-root="$(cd "$root" && pwd -P)" || exit 0
-[ "$root" != "$(cd "$HOME" && pwd -P)" ] || exit 0  # the home folder is not a project
-cd "$root" || exit 0
-# shellcheck source=../lib/saved-rules.sh
-. "$here/lib/saved-rules.sh"
-if git_dir="$(git rev-parse --absolute-git-dir)"; then state="$git_dir/never-say-it-twice"
-else git_dir='' state="$config/never-say-it-twice/projects/$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"; fi
-
-tmp="$(mktemp -d)" || exit 0
-trap 'rm -rf "$tmp"; exit 0' EXIT
+# shellcheck source=../lib/hook.sh
+. "$here/lib/hook.sh"
 most=300  # commits looked at
-
-git() { command git -c core.quotePath=false -c log.showSignature=false -c color.ui=false "$@"; }
-
-# The rules of this project. The developer's rules for all projects don't end because of something in this one.
-read_rules() {
-  rule_files | grep -vxF -- "$everywhere" > "$tmp/files"
-  rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ _ text; do
-    printf '%s\n' "$(shown "$f")$S$text"
-  done > "$tmp/rules"
-  [ -s "$tmp/rules" ]
-}
 
 # Shared by the awk programs below. A rule "names" something with a word that looks like code: a path, a file name, an
 # identifier, a ticket number, or anything in backticks.
@@ -139,10 +113,7 @@ tool() {
                 if (n > 10) print "\n" n - 10 " more rules name something that is gone: check the instruction files." }' "$tmp/gone"
         printf '\nThis is for after the task: finish it first, then handle these rules as below. If the files are only away for now (another branch, a stash, a step of what you are doing), do nothing.\n\n'
         cat "$here/lib/when-the-project-changed.md"
-      } | awk '
-        BEGIN { printf "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"" }
-        { gsub(/\\/, "&&"); gsub(/"/, "\\\""); gsub(/\t/, " "); gsub(/[[:cntrl:]]/, " "); printf "%s\\n", $0 }
-        END { print "\"}}" }'
+      } | answer PostToolUse
     fi
   fi
   case "$input" in *remember-rule* | *CLAUDE.*) note_named ;; esac  # the rules may have changed
@@ -162,7 +133,7 @@ gone_with_folders() {  # commit, kind, old path, new path -> old path, new path,
 }
 
 start() {
-  local head base='' tip f day
+  local head base='' tip
   head="$(git rev-parse -q --verify 'HEAD^{commit}')" || return
   mkdir -p "$state" || return
 
@@ -192,15 +163,7 @@ start() {
   read_rules || return
   if [ "${#unseen[@]}" = 1 ]; then
     # The first check in this project: from when the instruction file that was left alone the longest was last changed.
-    while IFS= read -r f; do
-      tip="$(git log -1 --format='%ct %H' -- "$f")"
-      if [ -z "$tip" ]; then
-        day="$(date -r "$f" '+%Y-%m-%d %H:%M:%S %z')"
-        tip="$(git log -1 --format='%ct %H' --before="$day")"
-      fi
-      printf '%s\n' "${tip:-0}"
-    done < "$tmp/files" | sort -n | head -1 > "$tmp/base"
-    base="$(cut -s -d ' ' -f 2 "$tmp/base")"
+    base="$(first_base)"
     [ -z "$base" ] || unseen[1]="^$base"
   fi
 
@@ -256,6 +219,7 @@ start() {
     }
     function label(c) { return id[c] == "uncommitted" ? "not committed yet" : "commit " id[c] " (" who[c] ", " day[c] "): \"" short(subject[c], 100) "\"" }
     function add(list, t) { return list (list ? ", " : "") t }
+    function commands_in(f) { return f ~ /(^|\/)((package|composer|deno)\.jsonc?|pyproject\.toml|Pipfile|\.?([Mm]ake|GNUmake|[Jj]ust)file|[Tt]askfile\.ya?ml)$/ }  # watch-for-commands compares these
     BEGIN {
       n = split("about after again also always because been before both code could does doesn done down each every file files first fixed fixes from give given have here into just keep last like line lines make more most must need never only other over project remove removed rule rules same should since some such than that their them then there these they this those through ticket under until update updated used uses using very want what when where which while will with without work would your added adding adds change changed changes merge merged pull request branch commit committed", w, " ")
       for (i = 1; i <= n; i++) stop[w[i]] = 1
@@ -297,7 +261,8 @@ start() {
     }
     FILENAME ~ /\/changed$/ {
       if (!($1 in number)) next
-      c = number[$1]; p = $4 != "" ? $4 : $3; rules_naming(p, found)
+      c = number[$1]; p = $4 != "" ? $4 : $3; if ($2 == "M" && commands_in(p)) next
+      rules_naming(p, found)
       for (r in found) if (!((c, r) in path)) path[c, r] = ($2 == "D" ? "removes " : "changes ") p
       next
     }
@@ -315,6 +280,7 @@ start() {
       }
       if (!now || ours || !/^[-+@]/) next
       names_in(tolower($0), found)
+      if (commands_in(in_file)) { t = tolower($0); sub(/^.[ \t]*"?/, "", t); sub(/"?[ \t]*[:=].*/, "", t); delete found[t] }
       for (t in found) if (t !~ /^#/ && !((now, t) in touched)) touched[now, t] = in_file
     }
     END {

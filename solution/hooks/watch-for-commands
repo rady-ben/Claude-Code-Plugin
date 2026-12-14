@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# watch-for-commands: keeps the rules about commands and the commands themselves together. Claude Code runs it (see
+# hooks.json). It makes no network or model calls, runs none of the project's commands, and changes no file of the project.
+#
+#   watch-for-commands start       a session starts: which commands changed since the last check, and which rules name them?
+#   watch-for-commands prompt      the developer sent a message: notes what the rules enforce
+#   watch-for-commands before      Claude is about to run a command: does a rule stop it? Did the commands change?
+#   watch-for-commands after       a command ended well: notes the checks that a rule wants to have run
+#   watch-for-commands failed      a command failed: what in this project can be behind it?
+#   watch-for-commands finishing   Claude is done: is there a check that a rule wants to have run by now?
+#
+# The commands are read from the project's own files each time (package.json, Makefile and the like: lib/commands.sh).
+# What each rule enforces is in .claude/command-rules.txt, which remember-rule writes.
+#
+# What it keeps, in .git/never-say-it-twice/, so on this computer only. No command is in there, only its name and a number
+# that changes when the command does:
+#   commands           the last commit that was checked, the files with commands, and their commands by name
+#   commands-pending   the same for the check that is going on; becomes "commands" once Claude has replied
+#   commands-seen      the commits and commands checked before, so that going back to another branch brings up nothing
+#   guards             what the rules enforce, from the command-rules files, with where each rule holds
+#   ran-*              empty files: their time says when a check last ran well
+#   started            an empty file: when the session started
+#   failures           how often a command failed here, as numbers without the command
+#   explained          the session in which Claude was told what to do about a failure
+mode="${1:-}"
+here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
+# shellcheck source=../lib/hook.sh
+. "$here/lib/hook.sh"
+# shellcheck source=../lib/commands.sh
+. "$here/lib/commands.sh"
+today="$(date +%Y-%m-%d)"
+
+# --- What Claude Code sent ----------------------------------------------------------------------------------------
+unescape='
+  function unescape(t,    out, at, c, n) {
+    out = ""
+    while (at = index(t, "\\")) {
+      c = substr(t, at + 1, 1); out = out substr(t, 1, at - 1); n = 2
+      if (c == "n") out = out "\n"
+      else if (c == "t") out = out "\t"
+      else if (c == "u") {
+        c = tolower(substr(t, at + 2, 4)); n = 6
+        out = out (c == "0026" ? "&" : c == "003c" ? "<" : c == "003e" ? ">" : c == "0027" ? "\047" : c == "000a" ? "\n" : "?")
+      } else if (c !~ /[rbf]/) out = out c
+      t = substr(t, at + n)
+    }
+    return out t
+  }'
+read_input() {  # sets from, session and a few more; the command line goes in $tmp/line
+  printf '%s\n' "$input" > "$tmp/input"
+  LC_ALL=C awk -f "$lib/json.awk" "$tmp/input" | awk -F "$S" '$2 !~ /^tool_response\036.*\036/' > "$tmp/fields"
+  field "tool_input"$'\036'"command" | head -c 20000 > "$tmp/line"
+  from="$(cd "$(field cwd)" && pwd -P)" || from="$root"  # without links, like $root
+  session="$(field session_id)" agent="$(field agent_id)"
+}
+field() { NAME="$1" LC_ALL=C awk -F "$S" "$unescape"' $2 == ENVIRON["NAME"] { print unescape($7); exit }' "$tmp/fields"; }
+
+# --- What the rules enforce ---------------------------------------------------------------------------------------
+# One line for each thing: number, folder the rule holds in, what it is about, kind (blocks, asks, before, first), number
+# of the rule, what enforces it, last day, where else it holds, file the rule is in, the rule.
+note_guards() {
+  mkdir -p "$state" || return
+  enforced > "$tmp/enforced"
+  if [ -s "$tmp/enforced" ]; then
+    rule_files > "$tmp/files"
+    rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ _ text; do
+      folder="$(folder_of "$f")"
+      case "$f" in "$everywhere") folder=. ;; "$root"/*) folder="${folder#"$root"}" folder="${folder#/}" ;; esac
+      printf '%s\n' "${folder:-.}$S$(shown "$f")$S$text"
+    done > "$tmp/texts"
+    awk -F "$S" -v S="$S" "$holding_rule"'
+      function part(t, name,    at) {  # what follows "Until: " and the like
+        if (!(at = index(t, " " name ": "))) return ""
+        t = substr(t, at + length(name) + 3); sub(/ (Until|Ticket|Why): .*/, "", t); sub(/ \([^()]*, [0-9-]+\)$/, "", t)
+        return t
+      }
+      FILENAME == ARGV[1] { if ($4 == "permission") permission[$2] = permission[$2] S $5 S; line[++n] = $0; next }
+      { for (i = 1; i <= n; i++) {
+          split(line[i], c, S)
+          if (c[4] == "permission" || !holds_rule($3, c[3])) continue
+          rest = substr($3, length(c[3]) + 1); until = part(rest, "Until")
+          if (!match(until, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) until = ""
+          by = (c[4] == "blocks" ? "deny" : "ask") " Bash(" c[5] " *)"
+          if (!index(permission[c[2]], S by S)) by = ""
+          print ++id S $1 S c[5] S c[4] S c[2] " " $1 S by S substr(until, 1, 10) S part(rest, "Applies") S $2 S c[3]
+        } }' "$tmp/enforced" "$tmp/texts"
+  fi > "$tmp/guards"
+  cat "$tmp/guards" > "$state/guards"
+}
+guard() { awk -F "$S" -v n="$1" '$1 == n { print; exit }' "$state/guards"; }
+known() { [ -s "$tmp/known" ] || command_files | project_commands > "$tmp/known"; }
+called() {  # called ITEM: a command of the project or a tool's, the way to write it in a text
+  case "$1" in *' in '*) printf "the \`%s\` %s in %s" "${1%% in *}" "$(word_for "${1##* in }")" "${1##* in }" ;; *) printf "\`%s\`" "$1" ;; esac
+}
+
+# --- Checks that have to run first --------------------------------------------------------------------------------
+marker() { printf '%s/ran-%s' "$state" "$(printf '%s' "$1" | cksum | cut -d ' ' -f 1)"; }  # marker ITEM
+changed_files() {  # changed_files [unpushed]: files that are not committed, or not pushed either; not the instruction files
+  if [ -n "$git_dir" ]; then
+    git diff --name-only HEAD || git ls-files
+    git ls-files -o --exclude-standard
+    if [ "${1:-}" = unpushed ]; then git diff --name-only '@{u}' HEAD || git diff-tree -r --root --no-commit-id --name-only HEAD; fi
+  else find . -maxdepth "$depth" \( "${skip[@]}" \) -prune -o -type f -print | sed 's|^\./||'; fi |
+    grep -vE '(^|/)((CLAUDE(\.local)?|AGENTS)\.md$|\.claude/)' | sort -u
+}
+newer_than() {  # newer_than FILE < FILES: the first of these that changed later
+  local f
+  while IFS= read -r f; do if [ -f "$f" ] && [ "$f" -nt "$1" ]; then printf '%s' "$f"; return; fi; done
+}
+still_to_run() {  # still_to_run RULE-NUMBER PASSED KIND: the checks of this rule that didn't run well since the last change
+  awk -F "$S" -v rule="$1" '$4 == "first" && $5 == rule { print $1 "\037" $3 }' "$state/guards" | while IFS="$S" read -r id item; do
+    case ",$2," in *",$id,"*) continue ;; esac
+    mark="$(marker "$item")"
+    if [ -e "$mark" ]; then file="$(newer_than "$mark" < "$tmp/changed-files")"; [ -n "$file" ] || continue; why="$file changed after it last ran"
+    else why="it has not ended well here yet, as far as this plugin saw"; fi
+    printf '%s\n' "- $(called "$item"): $why"
+  done
+}
+
+# --- Which commands changed ---------------------------------------------------------------------------------------
+snapshot() {  # snapshot < COMMANDS: each command by name, with a number for what it runs
+  LC_ALL=C awk -F "$S" -v S="$S" '
+    BEGIN { for (i = 1; i < 256; i++) code[sprintf("%c", i)] = i }
+    $4 == "broken" { print "broken" S $1; next }
+    $2 == "" { next }
+    { h = 5381; t = $3 S $5; n = split(t, c, ""); for (i = 1; i <= n; i++) h = (h * 33 + code[c[i]]) % 4294967296; print "command" S $1 S $2 S h }'
+}
+# compare OLD NEW: two snapshots. Says what changed: file, name, changed|gone|new|renamed, the new name.
+compare() {
+  local last='' quiet=''
+  last="$(awk -F "$S" '$1 == "commit" { print $2; exit }' "$1")"
+  if [ -n "$last" ] && [ "$last" != "$head" ] && { grep -qxF "commit$S$head" "$state/commands-seen" || ! git merge-base --is-ancestor "$last" "$head"; }; then quiet=yes; fi
+  cat "$state/commands-seen" > "$tmp/seen"
+  awk -F "$S" -v S="$S" -v quiet="$quiet" '
+    FILENAME ~ /\/seen$/ { seen[$0] = 1; next }
+    $1 == "broken" { broken[$2] = 1 }
+    $1 != "command" { next }
+    { k = $2 S $3 }
+    FILENAME == ARGV[2] { old[k] = $4; olds[++n] = k; next }
+    { new[k] = $4; news[++m] = k }
+    END {
+      for (i = 1; i <= m; i++) { split(news[i], c, S); if (!(news[i] in old)) fresh[c[1], new[news[i]]] = c[2] }
+      for (i = 1; i <= n; i++) {
+        k = olds[i]; split(k, c, S)
+        if ((c[1] in broken) || ((k in new) && new[k] == old[k])) continue
+        now = (k in new) ? new[k] : "-"
+        if (quiet && (("command" S k S now) in seen)) continue
+        if (k in new) print k S "changed" S
+        else if ((c[1], old[k]) in fresh) { print k S "renamed" S fresh[c[1], old[k]]; done[c[1], fresh[c[1], old[k]]] = 1 }
+        else print k S "gone" S
+      }
+      for (i = 1; i <= m; i++) { k = news[i]; split(k, c, S); if (!(k in old) && !((c[1], c[2]) in done) && !(quiet && (("command" S k S new[k]) in seen))) print k S "new" S }
+    }' "$tmp/seen" "$1" "$2"
+}
+old_commands() {  # old_commands COMMIT: the commands as they were then, in $tmp/then
+  local f name
+  rm -rf "$tmp/old"; mkdir -p "$tmp/old"
+  git ls-tree -r --name-only "$1" | awk -v names="${command_file_names[*]}" '
+    BEGIN { n = split(names, w, " "); for (i = 1; i <= n; i++) is[w[i]] = 1 }
+    { f = $0; sub(/.*\//, "", f) } (f in is) && !/(^|\/)(node_modules|vendor|\.venv|dist|fixtures|testdata)\//' | head -300 > "$tmp/then-files"
+  while IFS= read -r f; do
+    name="$tmp/old/$f"; mkdir -p "${name%/*}"; git show "$1:$f" > "$name"
+  done < "$tmp/then-files"
+  (cd "$tmp/old" && project_commands < "$tmp/then-files") > "$tmp/then"
+}
+fingerprints() {  # fingerprints < FILES: one line for each, with a number that changes when the file does
+  tr '\n' '\0' | xargs -0 cksum | awk -v S="$S" 'NF > 2 { n = $1 " " $2; sub(/^[0-9]+ [0-9]+ /, ""); print "file" S $0 S n }'
+}
+take_snapshot() {  # what is there now, in $tmp/now
+  head="$(git rev-parse -q --verify 'HEAD^{commit}')"
+  {
+    printf '%s\n' "commit$S$head"
+    cut -d "$S" -f 1 "$tmp/known" | sort -u | fingerprints
+    snapshot < "$tmp/known"
+  } > "$tmp/now"
+}
+keep() {  # keep FILE: a snapshot becomes the last one that was checked; a file that could not be read stays as it was
+  if grep -q "^broken$S" "$1" && [ -f "$state/commands" ]; then
+    awk -F "$S" 'FILENAME == ARGV[1] { if ($1 == "broken") broken[$2] = 1; else print; next } $1 == "command" && ($2 in broken)' "$1" "$state/commands" > "$tmp/kept"
+  else cat "$1" > "$tmp/kept"; fi
+  { cat "$state/commands-seen"; awk -F "$S" '$1 == "commit" || $1 == "command"' "$tmp/kept"
+    awk -F "$S" -v S="$S" 'FILENAME == ARGV[1] { if ($1 == "command") now[$2 S $3] = 1; next } $1 == "command" && !(($2 S $3) in now) { print "command" S $2 S $3 S "-" }' "$tmp/kept" "$state/commands"
+  } | awk '{ last[$0] = NR } END { for (l in last) print last[l] "\t" l }' | sort -n | cut -f 2- | tail -3000 > "$tmp/all-seen"
+  cat "$tmp/all-seen" > "$state/commands-seen"
+  cat "$tmp/kept" > "$state/commands"
+}
+
+# report OLD: puts the changes next to the rules they may matter for. Says nothing when nothing changed. $tmp/touched gets
+# the changes that have such a rule, and $tmp/related those rules.
+report() {
+  local f name how to old new said last='' none=''
+  : > "$tmp/touched"; : > "$tmp/related"
+  compare "$1" "$tmp/now" > "$tmp/changes"
+  [ -s "$tmp/changes" ] || return 1
+  # What the commands were before comes from git, not from a copy: from the last checked commit, or this one.
+  : > "$tmp/before"
+  for f in "$(awk -F "$S" '$1 == "commit" { print $2; exit }' "$1")" "$head"; do
+    [ -n "$f" ] || continue
+    old_commands "$f"
+    LC_ALL=C awk -F "$S" -v S="$S" 'FILENAME == ARGV[1] { body[$1, $2] = $3; next } $1 == "command" && (($2, $3) in body) { print $2 S $3 S $4 S body[$2, $3] }' "$tmp/then" <(snapshot < "$tmp/then") >> "$tmp/before"
+  done
+  # file, name, how, new name, before, now
+  awk -F "$S" -v S="$S" '
+    FILENAME == ARGV[1] { if ($1 == "command") hash[$2, $3] = $4; next }
+    FILENAME == ARGV[2] { if (hash[$1, $2] == $3) was[$1, $2] = $4; next }
+    FILENAME == ARGV[3] { is[$1, $2] = $3; next }
+    { name = $3 == "renamed" ? $4 : $2; print $1 S $2 S $3 S $4 S was[$1, $2] S is[$1, name] }' "$1" "$tmp/before" "$tmp/known" "$tmp/changes" > "$tmp/all"
+  read_rules || none=yes
+  cat "$state/guards" > "$tmp/enforcing"
+  # Which rules may be about a changed command: they name it, hold what it ran, or have a word that came or went.
+  [ -n "$none" ] || LC_ALL=C awk -F "$S" -v S="$S" -v touched="$tmp/touched" -v related="$tmp/related" '
+    function holds(text, word,    at, from, b, a) {
+      if (word == "") return 0
+      from = 1
+      while (at = index(substr(text, from), word)) {
+        at += from - 1; b = at > 1 ? substr(text, at - 1, 1) : " "; a = substr(text, at + length(word), 1)
+        if (b !~ /[a-z0-9_:-]/ && a !~ /[a-z0-9_-]/ && !(a == ":" && substr(text, at + length(word) + 1, 1) ~ /[a-z0-9]/)) return 1
+        from = at + 1
+      }
+      return 0
+    }
+    function names(text, name,    w, n, i, t) {  # the name on its own can be an ordinary word: "test"
+      if (index(text, "`" name "`")) return 1
+      if (name ~ /[a-z0-9][:_.-][a-z0-9]/) return holds(text, name)
+      n = split(text, w, /[^a-z0-9_:.-]+/)
+      for (i = 1; i <= n; i++) { t = w[i]; sub(/[.:]+$/, "", t); if (t == name && (w[i - 1] ~ /^(run|npm|pnpm|yarn|bun|make|just|task|poe|composer)$/ || w[i + 1] ~ /^(script|target|command|task|recipe)/)) return 1 }
+      return 0
+    }
+    function folder(f) { return sub(/\/[^\/]*$/, "", f) ? f : "" }
+    BEGIN { n = split("the and for with run all not dev prod true false npm_config only file files from into out new now src dist lib bin index main app test tests build start node", w, " "); for (i = 1; i <= n; i++) stop[w[i]] = 1 }
+    FILENAME ~ /enforcing$/ { if ($3 ~ / in /) enforces[$10] = enforces[$10] S $3 S; next }
+    FILENAME ~ /rules$/ { r = ++rules; file[r] = $1; text[r] = $2; next }
+    { c = ++n_changes; line[c] = $0
+      split("", a); split("", b); split("", differs)
+      n = split(tolower($5), w, /[^a-z0-9_-]+/); for (i = 1; i <= n; i++) a[w[i]] = 1
+      m = split(tolower($6), w, /[^a-z0-9_-]+/); for (i = 1; i <= m; i++) b[w[i]] = 1
+      if ($3 == "changed" && $5 != "") { for (t in a) if (!(t in b)) differs[t] = 1; for (t in b) if (!(t in a)) differs[t] = 1 }
+      for (r = 1; r <= rules; r++) {
+        in_rule = folder(file[r]); sub(/(^|\/)\.claude$/, "", in_rule); at = folder($1); low = tolower(text[r])
+        if (in_rule != "" && at != "" && in_rule != at && index(at, in_rule "/") != 1 && index(in_rule, at "/") != 1) continue
+        why = ""; rule = text[r]
+        for (e in enforces) if (index(rule, e) == 1 && index(enforces[e], S $2 " in " $1 S)) why = "what it enforces is about this command"
+        if (why == "" && names(low, tolower($2))) why = "it names this command"
+        if (why == "" && $3 != "new" && $5 ~ / / && index(low, tolower($5))) why = "it holds a copy of what this command ran"
+        if (why == "" && $3 != "new") for (t in differs) if (length(t) >= 3 && !(t in stop) && t !~ /^-/ && holds(low, t)) why = "it has the word " t
+        if (why == "") continue
+        if (!hits[r]++) order[++some] = r
+        if (hits[r] <= 3) about[r] = about[r] "\n  - `" $2 "` in " $1 ": " why
+        if (!(c in is_touched)) { is_touched[c] = 1; print $1 S $2 > touched }
+      }
+    }
+    END { for (i = 1; i <= some && i <= 12; i++) print "- Rule in " file[order[i]] ": " substr(text[order[i]], 1, 400) about[order[i]] > related
+          if (some > 12) print "- " some - 12 " more rules: compare the instruction files with the changes." > related }' "$tmp/enforcing" "$tmp/rules" "$tmp/all"
+
+  echo "never-say-it-twice: the project's commands changed since they were last checked."
+  while IFS="$S" read -r f name how to old new; do
+    if [ "$f" != "$last" ]; then
+      last="$f"
+      if [ ! -f "$f" ]; then said='the file is gone'
+      elif [ -n "$(git status --porcelain -- "$f")" ]; then said='not committed yet'
+      else said="last changed in commit $(git log -1 --date=short --format='%h (%an, %ad): "%s"' -- "$f" | cut -c 1-160)"; fi
+      printf '\n%s, %s:\n' "$f" "$said"
+    fi
+    old="${old:0:160}" new="${new:0:160}"
+    case "$how" in
+      changed) if [ -n "$old" ]; then echo "- \`$name\` was: $old"; echo "  now: $new"; else echo "- \`$name\` changed; now: $new"; fi ;;
+      renamed) echo "- \`$name\` is now called \`$to\`" ;;
+      gone)    echo "- \`$name\` is gone${old:+; it was: $old}" ;;
+      *)       echo "- \`$name\` is new: $new" ;;
+    esac
+  done < "$tmp/all" | masked | head -c 4000
+  if [ -s "$tmp/related" ]; then printf '\nThese changes may matter for these rules:\n\n'; head -c 2500 "$tmp/related"
+  else printf '\nNo saved rule seems to be about them.\n'; fi
+}
+
+start() {
+  local base baseline
+  mkdir -p "$state" || return
+  case "$input" in *'"source":"compact"'* | *'"source":"resume"'*) [ -e "$state/started" ] || : > "$state/started" ;; *) : > "$state/started" ;; esac
+  note_guards
+  [ -n "$git_dir" ] || return
+  known; take_snapshot
+  baseline="$state/commands"
+  if [ ! -s "$baseline" ] && read_rules; then  # the first check in this project
+    base="$(first_base)"
+    if [ -n "$base" ]; then old_commands "$base"; { printf '%s\n' "commit$S$base"; snapshot < "$tmp/then"; } > "$tmp/baseline"; baseline="$tmp/baseline"; fi
+  fi
+  leftover="$(left_over)"
+  if [ -s "$baseline" ] && report "$baseline" > "$tmp/report"; then
+    cat "$tmp/report"
+    if [ -s "$tmp/related" ]; then
+      printf '\nThis is for now: do this at the start of your first reply, before the task, because the task may depend on it.\n\n'
+      cat "$here/lib/when-commands-changed.md"
+    else echo "Mention in one short line at the start of your first reply what changed. There is nothing to ask."; fi
+  fi
+  [ -z "$leftover" ] || printf '\n%s\n' "$leftover"
+  cat "$tmp/now" > "$state/commands-pending"  # last: if this is cut short, the next start does it again
+}
+left_over() {  # permission rules made for a rule that is no longer in the instruction files
+  [ -s "$tmp/enforced" ] || return 0
+  awk -F "$S" -v S="$S" 'FILENAME == ARGV[1] { there[$10] = 1; next } !($3 in there) && !seen[$3]++ { print "- " $3 }' "$state/guards" "$tmp/enforced" > "$tmp/left-over"
+  [ -s "$tmp/left-over" ] || return 0
+  echo "never-say-it-twice: these rules are no longer in the instruction files, word for word, but what enforced them is still there:"
+  head -10 "$tmp/left-over"
+  echo "If one was only reworded by hand, run remember-rule with old: (the new wording), the same wording in old-rule:, and what it blocks or asks. To take away what is left of the others, run: echo 'tidy: yes' | remember-rule"
+}
+
+# --- Before a command ---------------------------------------------------------------------------------------------
+decide() {  # decide deny|ask < REASON
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":%s}}\n' "$1" "$(as_json)"
+}
+refusals() {  # what the permission rules in the settings refuse, in the form of guards: "npm install" from Bash(npm install *)
+  local kind file rule
+  for kind in team personal everywhere; do
+    file="$(settings_of "$kind")"
+    in_settings "$file" deny | while IFS= read -r rule; do
+      case "$rule" in 'Bash('*')') ;; *) continue ;; esac
+      words="${rule#Bash(}" words="${words%)}" words="${words%:\*}" words="${words% \*}"
+      case "$words" in *'*'* | '') continue ;; esac
+      printf '%s\n' "settings:$(shown "$file"):$rule$S.$S$words"
+    done
+  done
+}
+before() {
+  local changed='' id folder item kind rule by until applies where text met passed todo=''
+  read_input
+  [ -s "$tmp/line" ] || return
+  baseline="$state/commands-pending"; [ -f "$baseline" ] || baseline="$state/commands"
+  if [ -z "$agent" ] && [ -s "$baseline" ] && ! grep -q '^[[:space:]]*remember-rule' "$tmp/line"; then
+    awk -F "$S" '$1 == "file"' "$baseline" > "$tmp/were"
+    cut -d "$S" -f 2 "$tmp/were" | fingerprints | cmp -s - "$tmp/were" || changed=yes
+  fi
+  refusals > "$tmp/refusals"
+  [ -s "$state/guards" ] || [ -n "$changed" ] || [ -s "$tmp/refusals" ] || return
+  known
+  { [ ! -f "$state/guards" ] || cut -d "$S" -f 1-3 "$state/guards"; cat "$tmp/refusals"; } > "$tmp/all-guards"
+  what_runs "$tmp/known" "$tmp/all-guards" "$tmp/line" "$from" > "$tmp/runs"
+
+  while IFS="$S" read -r _ met _ passed; do
+    case "$met" in settings:*) continue ;; esac
+    IFS="$S" read -r id folder item kind rule by until applies where text < <(guard "$met")
+    [ -z "$until" ] || ! [[ "$until" < "$today" ]] || continue
+    if [ -n "$by" ]; then by="the permission rule ${by#* } in $(shown "$(settings_of "${rule%%[0-9]*}")")"
+    else by="a hook of the never-say-it-twice plugin"; fi
+    case "$kind" in
+      blocks)
+        if [ -n "$applies" ]; then
+          [ -s "$tmp/ask" ] || echo "never-say-it-twice: a rule in $where may forbid $(called "$item"): \"$text\" It applies: $applies Run it anyway?" > "$tmp/ask"
+          continue
+        fi
+        {
+          echo "never-say-it-twice: this command was stopped. A rule of this project forbids $(called "$item")."
+          printf '\nThe rule, in %s: %s\nEnforced by: %s\n\n' "$where" "$text" "$by"
+          cat "$here/lib/when-a-command-is-stopped.md"
+        } | decide deny
+        return ;;
+      asks) [ -s "$tmp/ask" ] || echo "never-say-it-twice: a rule in $where wants your OK for $(called "$item"): \"$text\"${applies:+ It applies: $applies}" > "$tmp/ask" ;;
+      before)
+        [ -z "$todo" ] || continue
+        case "$item" in 'git commit') changed_files ;; *) changed_files unpushed ;; esac > "$tmp/changed-files"
+        [ "$item" != 'git commit' ] || [ -s "$tmp/changed-files" ] || [ -z "$git_dir" ] || continue  # only the rules themselves changed
+        todo="$(still_to_run "$rule" "$passed")"
+        [ -z "$todo" ] || {
+          echo "never-say-it-twice: this command was stopped. A rule of this project wants something to run well before $(called "$item")."
+          printf '\nThe rule, in %s: %s\nEnforced by: %s\n\nStill to run:\n%s\n\n' "$where" "$text" "$by" "$todo"
+          printf 'Run that now, by itself, without "| tail" or "; echo" after it, which hide whether it failed. If it ends well, run this command again. If it fails, fix the cause first.\n\n'
+          cat "$here/lib/when-a-command-is-stopped.md"
+        } > "$tmp/stop" ;;
+    esac
+  done < <(grep "^hit$S" "$tmp/runs")
+  if [ -s "$tmp/stop" ]; then decide deny < "$tmp/stop"; return; fi
+
+  # The commands changed, by Claude or by someone else. Held back once when a rule is about the very command that runs now.
+  if [ -n "$changed" ]; then
+    take_snapshot
+    if report "$baseline" > "$tmp/report" && [ -s "$tmp/related" ]; then
+      awk -F "$S" 'FILENAME == ARGV[1] { changed[$1, $2] = 1; next } ($1 == "ran" || $1 == "missing") && (($2, $3) in changed) { found = 1 } END { exit !found }' "$tmp/touched" "$tmp/runs" && changed=now
+    else changed=''; fi
+    if [ "$baseline" = "$state/commands" ]; then keep "$tmp/now"; else cat "$tmp/now" > "$baseline"; fi
+    if [ "$changed" = now ]; then
+      {
+        cat "$tmp/report"
+        printf '\nThis command was held back, because it runs one of them. Handle the rules first, as below. Then run it again, if it is still the right one: it is not held back twice.\n\n'
+        cat "$here/lib/when-commands-changed.md"
+      } | decide deny
+      return
+    fi
+  fi
+  if [ -s "$tmp/ask" ]; then decide ask < "$tmp/ask"; return; fi
+  if [ -n "$changed" ]; then
+    { cat "$tmp/report"; printf '\nThis is for after the task: finish it first, then handle these rules as below.\n\n'; cat "$here/lib/when-commands-changed.md"; } | answer PreToolUse
+    return
+  fi
+  met="$(awk -F "$S" '$1 == "hit" && $2 ~ /^settings:/ { sub(/^settings:/, "", $2); print $2; exit }' "$tmp/runs")"
+  [ -z "$met" ] || {
+    echo "never-say-it-twice: a permission rule refuses this command: ${met#*:} in ${met%%:*}. No saved rule says why."
+    echo
+    cat "$here/lib/when-a-command-is-stopped.md"
+    echo "This permission rule was not made by remember-rule: to update or remove it, edit ${met%%:*}, and only after the developer chose that."
+  } | answer PreToolUse
+}
+
+# --- After a command ----------------------------------------------------------------------------------------------
+after() {
+  read_input
+  [ -s "$tmp/line" ] || return
+  if grep -qE 'remember-rule|CLAUDE\.|AGENTS\.|command-rules|settings' "$tmp/line"; then note_guards; fi
+  # With "npm test | tail" a failure looks like success: then only the output tells.
+  if [ -z "$agent" ]; then
+    { field "tool_response"$'\036'"stdout"; echo; field "tool_response"$'\036'"stderr"; } > "$tmp/said"
+    if grep -qE '^(npm (ERR!|error) |.*(ERR_PNPM_|ELIFECYCLE|Missing script: )|error Command .* not found|g?make(\[[0-9]+\])?: \*\*\* |error: Recipe .* failed|task: Failed to run )' "$tmp/said"; then explain PostToolUse; return; fi
+  fi
+  grep -q "${S}first$S" "$state/guards" || return
+  [ "$(awk -F "$S" '$2 == "tool_input\036run_in_background" { print $7 }' "$tmp/fields")" != true ] || return  # still running
+  known
+  awk -F "$S" -v S="$S" '$4 == "first" { print $1 S $2 S $3 }' "$state/guards" > "$tmp/firsts"
+  what_runs "$tmp/known" "$tmp/firsts" "$tmp/line" "$from" | awk -F "$S" '$1 == "hit" && $3 == 1 { print $2 }' | while IFS= read -r id; do
+    : > "$(marker "$(guard "$id" | cut -d "$S" -f 3)")"
+  done
+}
+
+failed() {
+  read_input
+  [ -s "$tmp/line" ] && [ -z "$agent" ] && [ "$(awk -F "$S" '$2 == "is_interrupt" { print $7 }' "$tmp/fields")" != true ] || return
+  field error > "$tmp/said"
+  explain PostToolUseFailure
+}
+
+explain() {  # explain EVENT: what in this project can be behind the failure of this command
+  local f name partial body first='' times hash line
+  known
+  { [ ! -f "$state/guards" ] || cut -d "$S" -f 1-3 "$state/guards"; } > "$tmp/all-guards"
+  what_runs "$tmp/known" "$tmp/all-guards" "$tmp/line" "$from" > "$tmp/runs"
+  {
+    while IFS="$S" read -r how f name partial; do
+      body="$(F="$f" N="$name" awk -F "$S" '$1 == ENVIRON["F"] && $2 == ENVIRON["N"] { print $3; exit }' "$tmp/known")"
+      case "$how" in
+        ran)
+          line="- It runs \`$name\` from $f: ${body:0:240}"
+          if [ -n "$git_dir" ]; then
+            if [ -n "$(git status --porcelain -- "$f")" ]; then line="$line (the file has changes that are not committed)"
+            else line="$line (the file last changed in commit $(git log -1 --date=short --format='%h, %an, %ad: %s' -- "$f" | cut -c 1-120))"; fi
+          fi
+          printf '%s\n' "$line" ;;
+        missing) echo "- $f has no \`$name\`. It has: $(F="$f" awk -F "$S" '$1 == ENVIRON["F"] && $4 == "command" { printf "%s%s", n++ ? ", " : "", $2; if (n == 40) exit }' "$tmp/known")" ;;
+      esac
+    done < <(grep -E "^(ran|missing)$S" "$tmp/runs" | head -4)
+    awk -F "$S" '$4 == "broken" { print "- " $1 " is not valid JSON" }' "$tmp/known"
+    if grep -qE '(^|[^a-z])(npm|pnpm|yarn|bun)([^a-z]|$)' "$tmp/line"; then awk -F "$S" '$2 == "packageManager" { print "- " $1 " sets packageManager to " $3; exit }' "$tmp/known"; fi
+    # Rules that name this command or its tool.
+    rule_files > "$tmp/files"
+    rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ _ body; do printf '%s\n' "$(shown "$f")$S$body"; done > "$tmp/rules"
+    LC_ALL=C awk -F "$S" '
+      function has(text, word,    at, from, b, a) {
+        from = 1
+        while (at = index(substr(text, from), word)) {
+          at += from - 1; b = at > 1 ? substr(text, at - 1, 1) : " "; a = substr(text, at + length(word), 1)
+          if (b !~ /[a-z0-9_-]/ && a !~ /[a-z0-9_-]/) return 1
+          from = at + 1
+        }
+        return 0
+      }
+      FILENAME == ARGV[1] { if ($1 == "ran" || $1 == "missing") name[++n] = tolower($3)
+                  if ($1 == "words") { split(tolower($2), w, " "); t = w[1]; sub(/.*\//, "", t); if (length(t) >= 2) tool[++m] = t; if (w[1] ~ /^(npx|pnpx|bunx)$/) tool[++m] = w[2] }
+                  next }
+      { low = tolower($2); is = 0
+        for (i = 1; i <= n; i++) if (index(low, "`" name[i] "`") || (name[i] ~ /[:_-]/ && has(low, name[i]))) is = 1
+        for (i = 1; i <= m; i++) {
+          plain = tool[i] ~ /^(make|just|task|go|find|test|time|sort|cut|which|read|set|head|sleep|watch|look|less|more|cat|echo|cd|ls|rm|mv|cp|sh|node|env|true|false|print|file|date|kill|touch|open)$/
+          if (plain ? index(low, "`" tool[i]) : has(low, tool[i])) is = 1
+        }
+        if (is && shown++ < 6) print "- Rule in " $1 ": " substr($2, 1, 300) }' "$tmp/runs" "$tmp/rules"
+    # Hooks in the settings that run before a command. The plugin's own say so themselves.
+    for kind in team personal everywhere; do
+      f="$(settings_of "$kind")"; [ -f "$f" ] || continue
+      LC_ALL=C awk -f "$lib/json.awk" "$f" | awk -F "$S" -v file="$(shown "$f")" '$2 ~ /^hooks\036PreToolUse\036[0-9]+\036hooks\036[0-9]+\036command$/ && n++ < 3 { print "- Hook before commands, in " file ": " substr($7, 1, 120) }'
+    done
+    hash="$(tr -s '[:space:]' ' ' < "$tmp/line" | cksum | cut -d ' ' -f 1)"
+    times="$(awk -v h="$hash" '$1 == h { print $2 }' "$state/failures")"
+    [ "${times:-0}" -lt 1 ] || echo "- This same command failed here $((times + 1)) times now"
+    mkdir -p "$state"
+    { awk -v h="$hash" '$1 != h' "$state/failures" | tail -300; echo "$hash $((${times:-0} + 1))"; } > "$tmp/failures"
+    cat "$tmp/failures" > "$state/failures"
+  } | masked > "$tmp/facts"
+
+  # Looking for a file that isn't there is part of the work, not a command of the project that is broken.
+  if [ ! -s "$tmp/facts" ] && ! awk -F "$S" '$1 == "words" { split($2, w, " "); if (w[1] !~ /^(ls|cat|head|tail|grep|egrep|rg|find|fd|test|\[|\[\[|diff|cmp|stat|file|wc|sed|awk|cd|which|type|command|echo|printf|pgrep|lsof|readlink|realpath|sleep|kill|true|false)$/) other = 1 } END { exit !other }' "$tmp/runs"; then return; fi
+  {
+    if [ "$1" = PostToolUse ]; then echo "never-say-it-twice: this command counts as ended well, but its output shows that something in it failed."
+    else echo "never-say-it-twice: a command failed."; fi
+    if [ -s "$tmp/facts" ]; then printf '\nWhat this project has on it:\n'; head -c 4500 "$tmp/facts"; else echo "No rule, command file or setting of this project seems to be about it."; fi
+    echo
+    if [ "$(cat "$state/explained")" = "$session" ] && [ -n "$session" ]; then
+      echo "Find the cause among these, the code and the configuration, as you were told at the first failure. If two things in the project contradict each other, show both to the developer and ask with a menu: update, archive, keep, or something else."
+    else
+      cat "$here/lib/when-a-command-fails.md"
+      mkdir -p "$state" && printf '%s\n' "$session" > "$state/explained"
+    fi
+  } | answer "$1"
+}
+
+# --- At the end of a reply ----------------------------------------------------------------------------------------
+finishing() {
+  local todo='' rule where text until
+  if [ -f "$state/commands-pending" ]; then cat "$state/commands-pending" > "$tmp/checked"; keep "$tmp/checked"; rm -f "$state/commands-pending"; fi
+  case "$input" in *'"stop_hook_active":true'*) return ;; esac  # asked once already
+  grep -q "${S}finishing${S}before$S" "$state/guards" || return
+  changed_files unpushed | while IFS= read -r f; do [ ! "$f" -nt "$state/started" ] || printf '%s\n' "$f"; done > "$tmp/changed-files"
+  [ -s "$tmp/changed-files" ] || return
+  awk -F "$S" -v S="$S" '$3 == "finishing" && $4 == "before" { print $5 S ($7 == "" ? "9999" : $7) S $9 S $10 }' "$state/guards" | while IFS="$S" read -r rule until where text; do
+    ! [[ "$until" < "$today" ]] || continue
+    todo="$(still_to_run "$rule" '')"
+    [ -z "$todo" ] || printf 'The rule, in %s: %s\nStill to run:\n%s\n\n' "$where" "$text" "$todo"
+  done > "$tmp/todo"
+  [ -s "$tmp/todo" ] || return
+  {
+    printf 'never-say-it-twice: a rule of this project wants something to run well before you are done.\n\n'
+    cat "$tmp/todo"
+    echo 'Run that now, by itself. If it fails because of what you changed, fix that. If it fails for another reason, or the rule seems out of date, tell the developer what failed and ask with an `AskUserQuestion` menu whether to update the rule, archive it, or keep it.'
+  } > "$tmp/reason"
+  printf '{"decision":"block","reason":%s}\n' "$(as_json < "$tmp/reason")"
+}
+
+case "$mode" in
+  start)     start ;;
+  prompt)    note_guards ;;
+  before)    before ;;
+  after)     after ;;
+  failed)    failed ;;
+  finishing) finishing ;;
+esac

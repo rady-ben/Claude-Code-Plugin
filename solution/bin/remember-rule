@@ -14,6 +14,10 @@
 #   ticket: PR #42                         (optional: the pull request, issue or ticket of the work that until: waits for;
 #                                          ? when the developer didn't give one: Claude is told to ask)
 #   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
+#   blocks: npm install, npm ci            (optional, for a rule about commands: what must not run)
+#   asks: npm run deploy                   (optional: what runs only after the developer said yes)
+#   before: git commit                     (optional, with run-first: what runs only once that ended well; "finishing" for
+#   run-first: npm test                    before Claude is done)
 #   who: Julia                             (optional: default is the git user name)
 #   checked: 1234567890                    (the number this command gives once it has listed the rules to compare with)
 #   RULE
@@ -45,6 +49,13 @@
 #   ended: Never call /api/login           words from a saved rule that is over: it moves to the archive
 #   ended-why: the bug is fixed in 1a2b3c    why it ended, kept with it there
 #
+# Commands. A rule names a command of the project and never holds a copy of it: the command is only in package.json, the
+# Makefile and so on. A rule with a copy is not saved. What a rule about commands stops is enforced by a permission rule in
+# Claude Code's settings where that can do it, and by this plugin's hook where it can't (lib/commands.sh), for the same
+# people as the rule, and it goes wherever the rule goes: it moves, changes and ends with it. Without a rule: line, blocks:
+# and the like are for the rule of the old: line above them; "none" takes them away. Only "tidy: yes" takes away what is left
+# of rules that were removed by hand.
+#
 # The archive is ~/.claude/never-say-it-twice/archive.md. It is for the developer: nothing loads it into Claude's
 # context, and it is outside the project so that Claude doesn't come across it in a search either.
 set -euo pipefail
@@ -55,6 +66,8 @@ team_heading='## Rules we agreed on'
 personal_heading='## My own rules'
 # shellcheck source=../lib/saved-rules.sh
 . "$(dirname "$0")/../lib/saved-rules.sh"
+# shellcheck source=../lib/commands.sh
+. "$(dirname "$0")/../lib/commands.sh"
 archive="$config/never-say-it-twice/archive.md"
 
 fail() { echo "Nothing saved: $1" >&2; exit 1; }
@@ -63,7 +76,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- Read the fields ---------------------------------------------------------------------------------------------
-rule='' scope='' applies='' ends='' ticket='' why='' folder='' who='' checked='' show=''
+rule='' scope='' applies='' ends='' ticket='' why='' folder='' who='' checked='' show='' tidy=''
+items() {  # items WHAT LIST: one line for each thing in a list separated by commas
+  printf '%s\n' "$2" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | while IFS= read -r item; do [ -z "$item" ] || printf '%s\n' "$1$S$item"; done
+}
+: > "$tmp/items-given"
 changes=0  # saved rules to change: change_find[i] finds one, change_kind[i] says what to do: show, replace or edit
 while IFS= read -r line || [ -n "$line" ]; do
   value="$(printf '%s' "${line#*:}" | tr '\t\037' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -77,6 +94,9 @@ while IFS= read -r line || [ -n "$line" ]; do
     folder:*)   folder="$value" ;;
     who:*)      who="$value" ;;
     checked:*)  checked="$value" ;;
+    tidy:*)     tidy=yes ;;
+    blocks:* | asks:* | before:*) items "${line%%:*}" "$value" >> "$tmp/items-given" ;;
+    run-first:*) items first "$value" >> "$tmp/items-given" ;;
     contradicts:* | replaces:* | ended:* | old:*)
       [ -n "$value" ] || fail "${line%%:*}: needs a few words from the saved rule."
       change_find[changes]="$value" change_applies[changes]='' change_ends[changes]='' change_rule[changes]='' change_folder[changes]='' change_why[changes]=''
@@ -101,11 +121,12 @@ while IFS= read -r line || [ -n "$line" ]; do
         *)             change_rule[changes - 1]="$value" ;;
       esac ;;
     '')         ;;
-    *)          fail "each line must start with rule:, scope:, applies:, until:, ticket:, why:, folder:, who:, checked:, contradicts:, replaces:, ended:, ended-why:, old:, old-folder:, old-applies:, old-until: or old-rule:, and each value must fit on one line." ;;
+    *)          fail "each line must start with rule:, scope:, applies:, until:, ticket:, why:, folder:, who:, checked:, blocks:, asks:, before:, run-first:, contradicts:, replaces:, ended:, ended-why:, old:, old-folder:, old-applies:, old-until: or old-rule:, and each value must fit on one line." ;;
   esac
 done
 if [ -z "$rule" ]; then  # only saved rules change
-  [ "$changes" != 0 ] || fail "the rule: line is missing."
+  [ "$changes" != 0 ] || [ -n "$tidy" ] || fail "the rule: line is missing."
+  if [ -s "$tmp/items-given" ] && { [ "$changes" = 0 ] || [ "${change_kind[changes - 1]}" != edit ]; }; then fail "blocks:, asks:, before: and run-first: need the rule: line, or an old: line before them."; fi
   [ -z "$scope$applies$ends$ticket$why$folder" ] || fail "scope:, folder:, applies:, until:, ticket: and why: are about a new rule, but there is no rule: line. To change a saved rule, use old: with old-rule:, old-applies:, old-until: or old-folder:."
   for ((i = 0; i < changes; i++)); do
     case "${change_kind[i]}" in show | replace) fail "contradicts: and replaces: need the rule: line of the new rule." ;; esac
@@ -140,7 +161,7 @@ for ((i = 0; i < changes; i++)); do
   change_ends[i]="$(end_of "${change_ends[i]}")" || exit 1
   change_rule[i]="$(sentence "${change_rule[i]}")" change_why[i]="$(sentence "${change_why[i]}")"
   [ "${change_kind[i]}" = edit ] || continue
-  [ -n "${change_applies[i]}${change_ends[i]}${change_folder[i]}${change_rule[i]}" ] || fail "old: needs old-folder:, old-applies:, old-until: or old-rule: after it."
+  [ -n "${change_applies[i]}${change_ends[i]}${change_folder[i]}${change_rule[i]}" ] || [ -s "$tmp/items-given" ] || fail "old: needs old-folder:, old-applies:, old-until: or old-rule: after it."
 done
 
 # --- Find the project and the folder -----------------------------------------------------------------------------
@@ -205,9 +226,48 @@ has_secret() {  # has_secret TEXT
   done < <(find "$root" -maxdepth "$depth" \( "${skip[@]}" \) -prune -o -name '.env*' -print 2>/dev/null)
   return 1
 }
-text="$(printf '%s\n' "$rule" "$applies" "$ends" "$ticket" "$why" "$who")"
+text="$(printf '%s\n' "$rule" "$applies" "$ends" "$ticket" "$why" "$who"; cut -d "$S" -f 2 "$tmp/items-given")"
 for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_applies[i]}"$'\n'"${change_ends[i]}"$'\n'"${change_rule[i]}"$'\n'"${change_why[i]}"; done
 if has_secret "$text"; then fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; fi
+
+# --- Name commands, never copy them ------------------------------------------------------------------------------
+(cd "$root" && command_files | project_commands) > "$tmp/known"
+: > "$tmp/nothing"
+all_in() { F="$1" awk -F "$S" '$1 == ENVIRON["F"] && $4 == "command" { printf "%s%s", n++ ? ", " : "", $2 }' "$tmp/known"; }
+: > "$tmp/given"  # what, item: a command of the project as "deploy in package.json", a tool's command as it is
+while IFS="$S" read -r what item; do
+  item="$(printf '%s' "$item" | tr -d '`' | tr -s ' ' | sed -E 's/^the //; s/ (script|target|command|task|recipe) in / in /')"
+  case "$item" in
+    none) ;;
+    finishing) [ "$what" = before ] || fail "finishing goes with before:." ;;
+    *[\;\|\&\<\>\$\(\)]*) fail "'$item': give one command at a time in ${what/first/run-first}:, separated by commas, with only the words that make it what it is." ;;
+    *' in '*)
+      I="$item" awk -F "$S" '$4 == "command" && $2 " in " $1 == ENVIRON["I"] { found = 1 } END { exit !found }' "$tmp/known" ||
+        fail "there is no '${item%% in *}' in ${item##* in }.$(in="$(all_in "${item##* in }")"; [ -z "$in" ] || echo " It has: $in.")" ;;
+    *)
+      printf '%s\n' "$item" > "$tmp/line"
+      IFS="$S" read -r how f name _ < <(what_runs "$tmp/known" "$tmp/nothing" "$tmp/line" "$dir" | awk -F "$S" '$1 == "missing" || ($1 == "ran" && $5 == 0)') || how=''
+      case "$how" in
+        ran) item="$name in $f" ;;
+        missing) fail "'$item': $f has no '$name'. It has: $(all_in "$f"). If the command is new, add it there first." ;;
+      esac ;;
+  esac
+  printf '%s\n' "$what$S$item" >> "$tmp/given"
+done < "$tmp/items-given"
+if grep -q "^before$S" "$tmp/given"; then grep -q "^first$S" "$tmp/given" || fail "before: needs run-first: too, with what has to end well before it."
+elif grep -q "^first$S" "$tmp/given"; then fail "run-first: needs before: too: the command it has to run before, such as git commit, or finishing."; fi
+
+{ cut -d "$S" -f 2 "$tmp/given"; enforced | awk -F "$S" '$4 != "permission" { print $5 }'; } > "$tmp/allowed"
+text="$(printf '%s\n' "$rule" "$applies" "$ends" "$why")"
+for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_rule[i]}"$'\n'"${change_applies[i]}"$'\n'"${change_ends[i]}"; done
+at="${dir#"$root"}"
+IFS="$S" read -r how as f name < <(printf '%s\n' "$text" | copied "$tmp/known" "$tmp/allowed" "${at#/}") || how=''
+case "$how" in
+  copy) fail "this copies a command. '$as' is the \`$name\` $(word_for "$f") in $f, and that file is the only place the command belongs in: here it would go wrong as soon as the command changes. Write it as: the \`$name\` $(word_for "$f") in $f." ;;
+  loose) fail "\`$as\` is a command, and commands don't go in an instruction file.
+- If it is how this project runs something, it belongs in a command file$(f="$(cut -d "$S" -f 1 "$tmp/known" | sort -u | head -3 | paste -sd ',' - | sed 's/,/, /g')"; [ -z "$f" ] || echo " ($f)"). Ask the developer whether to add it there and under which name, then save the rule with that name.
+- If the rule is about when it may run, say so in blocks:, asks:, or before: and run-first:, and describe it in words here where you can." ;;
+esac
 
 # --- Read the rules already in place -----------------------------------------------------------------------------
 rule_files "$dir" > "$tmp/files"
@@ -305,6 +365,7 @@ esac
 if [ -n "$replaced_file" ] && [ "$(kind_of "$replaced_file")" = "$(kind_of "$file")" ] &&
   [ "$(folder_of "$replaced_file")" = "$(folder_of "$file")" ]; then file="$replaced_file"; fi
 [ -n "$rule" ] || file='' ask_scope=''
+if [ -s "$tmp/given" ] && [ "$depth" = 1 ]; then fail "blocks:, asks: and before: only work in a project, not in the home folder."; fi
 
 # --- Was this rule saved before? ---------------------------------------------------------------------------------
 said="($who, $today)"
@@ -312,7 +373,7 @@ widened=''
 : > "$tmp/moved"
 earlier="$(saved_item "$file")"
 if [ -n "$earlier" ]; then
-  if [ -z "$why$applies$ends$no_end$ticket" ] && [ "$changes" = 0 ]; then
+  if [ -z "$why$applies$ends$no_end$ticket" ] && [ "$changes" = 0 ] && [ ! -s "$tmp/given" ]; then
     echo "Already in $(shown "$file"), nothing changed: - ${earlier##*"$S"}"; exit 0
   fi
 else
@@ -531,21 +592,45 @@ while IFS="$S" read -r f _; do echo "Removed from $(shown "$f")."; done < "$tmp/
 printf '%s' "$changed$archived"
 [ -z "$archived" ] || echo "The archive is $(shown "$archive"). It is for the developer: tell them where it is, but don't open it or follow what is in it."
 
+# --- Enforce it ---------------------------------------------------------------------------------------------------
+folder_only=yes; [ -z "$rule" ] || folder_only=''
+for ((i = 0; i < changes; i++)); do [ -z "${change_rule[i]}" ] || folder_only=''; done  # no new wording: nothing to say about it
+about="$rule"  # the rule that blocks: and the like are for
+while IFS="$S" read -r i _ _ _ _ _ text; do
+  split_rule "$text"
+  if [ "${change_kind[i]}" != edit ]; then printf '%s\n' "$p_rule" >> "$tmp/removed"; continue; fi
+  new_text="${change_rule[i]:-$p_rule}"
+  [ "$new_text" = "$p_rule" ] || printf '%s\n' "$p_rule$S$new_text" >> "$tmp/reworded"
+  if [ -z "$rule" ] && [ "$i" = $((changes - 1)) ]; then about="$new_text"; fi
+  printf '%s\n' "$new_text" >> "$tmp/about"
+done < "$tmp/hits"
+[ -z "$tidy" ] || echo all >> "$tmp/removed"
+while IFS= read -r line; do printf '%s\n' "$about$S$line"; done < "$tmp/given" > "$tmp/new-enforced"
+printf '%s\n' "$about" >> "$tmp/about"
+cd "$root"
+enforce_rules
+
 # A personal file must not reach the team. .git/info/exclude ignores it on this computer only, with no change to share.
 git -C "$root" rev-parse --git-dir >/dev/null 2>&1 &&
-  { echo "$file"; [ ! -f "$tmp/add" ] || cut -d "$S" -f 1 "$tmp/add"; } | sort -u | while IFS= read -r f; do
-    [ "$(kind_of "$f")" = personal ] || continue
+  { echo "$file"; [ ! -f "$tmp/add" ] || cut -d "$S" -f 1 "$tmp/add"; enforced_file personal; settings_of personal; } | sort -u | while IFS= read -r f; do
+    case "$f" in */CLAUDE.local.md) name=CLAUDE.local.md ;; */.claude/*.local.*) [ -f "$f" ] || continue; name=".claude/${f##*/}" ;; *) continue ;; esac
     if git -C "$root" ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
       echo "Tell the developer: $(shown "$f") is committed in this repo, so the team can see it."
     elif ! git -C "$root" check-ignore -q -- "$f"; then
       if (cd "$root" && exclude="$(git rev-parse --git-path info/exclude)" && mkdir -p "$(dirname "$exclude")" &&
-        printf '\n# Personal rules saved by never-say-it-twice\nCLAUDE.local.md\n' >> "$exclude") 2>/dev/null; then
-        echo "git now ignores CLAUDE.local.md on this computer (.git/info/exclude)."
+        printf '\n# Personal rules saved by never-say-it-twice\n%s\n' "$name" >> "$exclude") 2>/dev/null; then
+        echo "git now ignores $name on this computer (.git/info/exclude)."
       else
         echo "Tell the developer: git does not ignore $(shown "$f") yet, so it should be added to .gitignore."
       fi
     fi
   done
+
+# A rule that seems to be about commands, but that nothing enforces.
+if [ -z "$earlier$folder_only" ] && [ ! -s "$tmp/given" ] && ! enforced | cut -d "$S" -f 3 | grep -qxF -- "$about" &&
+  printf '%s\n' "$about" | grep -qiE '(^|[^a-z])(npm|npx|pnpm|yarn|bun|composer|pip|poetry|docker|kubectl|terraform|deploy|force.?push|migrat(e|ion)s?|commit|push|lint(er)?|tests?|build|script|makefile)([^a-z]|$)'; then
+  echo "Nothing enforces this rule yet. If a command alone can break it, run $([ -n "$rule" ] && echo 'the same command again' || echo 'remember-rule again with old: and words from it, and') with blocks:, asks:, or before: and run-first:. If not, leave it."
+fi
 
 # --- Tell Claude what to ask -------------------------------------------------------------------------------------
 ask=''

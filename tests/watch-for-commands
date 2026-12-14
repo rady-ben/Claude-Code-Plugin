@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Tests for solution/hooks/watch-for-commands and for the rules about commands in solution/bin/remember-rule.
+# Run: tests/watch-for-commands
+# Each case gets its own throwaway project and its own fake ~/.claude, so nothing of yours is touched. None of the
+# commands in here is ever run: the hook only reads them.
+set -uo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+hook="$here/solution/hooks/watch-for-commands" cmd="$here/solution/bin/remember-rule"
+top="$(mktemp -d)"
+trap 'rm -rf "$top"' EXIT
+passed=0 failed=0 n=0 out=''
+
+start() {  # start "what this case shows": a fresh project
+  n=$((n + 1)) name="$1"
+  export HOME="$top/$n/home" CLAUDE_CONFIG_DIR="$top/$n/home/.claude" CLAUDE_PROJECT_DIR="$top/$n/shop"
+  mkdir -p "$CLAUDE_CONFIG_DIR" "$CLAUDE_PROJECT_DIR/packages/legacy"
+  cd "$CLAUDE_PROJECT_DIR" || exit 1
+  git init -q -b main . && git config user.name Sam && git config user.email sam@example.com
+  printf '{\n  "name": "shop",\n  "scripts": {\n    "test": "jest --ci",\n    "lint": "eslint .",\n    "deploy": "./deploy.sh prod",\n    "release": "npm run lint && npm run deploy"\n  }\n}\n' > package.json
+  printf '# Shop\n' > CLAUDE.md; echo 1 > app.js
+  git add -A && git commit -qm "First version"
+  session
+}
+quoted() { printf '%s' "$1" | awk 'BEGIN { printf "\"" } { gsub(/\\/, "&&"); gsub(/"/, "\\\""); printf "%s%s", (NR > 1 ? "\\n" : ""), $0 } END { printf "\"" }'; }
+hook() { out="$(printf '%s' "${2:-{\}}" | "$hook" "$1" 2>&1)"; }  # hook MODE [JSON]
+session() { hook start '{"source":"startup"}'; local said="$out"; hook prompt; hook finishing; out="$said"; }
+about() { hook "$1" "{\"session_id\":\"${session_id:-s1}\",\"cwd\":$(quoted "${cwd:-$PWD}"),\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(quoted "$2"),\"description\":\"x\"}${3:-}}"; }
+before() { about before "$1" "${2:-}"; }
+ran() { before "$1"; about after "$1" ",\"tool_response\":{\"stdout\":$(quoted "${2:-fine}"),\"stderr\":\"\"}"; }
+fails() { about failed "$1" ",\"error\":$(quoted "Exit code 1
+${2:-it broke}"),\"is_interrupt\":false"; }
+commit() { git add -A && git commit -q --allow-empty -m "$1"; }
+save() {  # save "rule: ..." ...: the command, and again with the number it asks for
+  local number
+  out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"
+  number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
+  [ -z "$number" ] || out="$(printf '%s\n' "$@" "checked: $number" | "$cmd" 2>&1)"
+  local said="$out"; hook prompt; out="$said"
+}
+ok() { passed=$((passed + 1)); }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s: %s\n' "$name" "$1"; printf '%s\n' "$out" | cut -c 1-900 | sed 's/^/        /' | head -20; }
+says() { case "$out" in *"$1"*) ok ;; *) bad "should say '$1'" ;; esac; }
+not_says() { case "$out" in *"$1"*) bad "should not say '$1'" ;; *) ok ;; esac; }
+silent() { if [ -z "$out" ]; then ok; else bad "should say nothing${1:+: $1}"; fi; }
+valid() { if printf '%s' "$out" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null; then ok; else bad "should be valid JSON"; fi; }
+stops() { before "$1"; case "$out" in *'"permissionDecision":"deny"'*) ok ;; *) bad "should stop: $1" ;; esac; }
+asks() { before "$1"; case "$out" in *'"permissionDecision":"ask"'*) ok ;; *) bad "should ask: $1" ;; esac; }
+lets() { before "$1"; case "$out" in *permissionDecision*) bad "should let through: $1" ;; *) ok ;; esac; }
+has() { if grep -qF -- "$2" "$1" 2>/dev/null; then ok; else out="$(cat "$1" 2>&1)"; bad "$1 should have '$2'"; fi; }
+hasnt() { if grep -qF -- "$2" "$1" 2>/dev/null; then out="$(cat "$1")"; bad "$1 should not have '$2'"; else ok; fi; }
+settings=.claude/settings.json rules=.claude/command-rules.txt
+
+# --- A command is in one place only ---
+start "a rule with a copy of a command is not saved; with its name it is"
+save "rule: Run the tests with jest --ci" "scope: team"; says "this copies a command"; says "the \`test\` script in package.json"; hasnt CLAUDE.md jest
+save "rule: Use npm run deploy for releases" "scope: team"; says "Write it as: the \`deploy\` script in package.json"; hasnt CLAUDE.md "npm run"
+save "rule: Run npm test first" "scope: team"; says "the \`test\` script"
+save "rule: Keep it fast" "scope: team" "why: \`yarn lint\` is slow"; says "the \`lint\` script"
+save "rule: Run the \`test\` script in package.json after each change" "scope: team" "why: x"; says "Saved in CLAUDE.md"; says "Nothing enforces this rule yet"
+save "old: Run the \`test\`" "old-rule: Run npm test after each change"; says "this copies a command"; hasnt CLAUDE.md "npm test"
+save "rule: Deployment needs a test of the release" "scope: team"; says "Saved in"
+
+start "a command that is in no file: ask to add it, unless the rule is about when it may run"
+save "rule: Start the database with \`docker compose up -d db\`" "scope: team"; says "belongs in a command file (package.json)"; hasnt CLAUDE.md docker
+save "rule: Never \`git push --force\`" "scope: team" "blocks: git push --force"; says "Saved in"
+save "rule: Read \`src/app and more\` first" "scope: team"; says "Saved in"
+
+start "ordinary words are no command: 'make test data small'"
+printf 'test:\n\tgo test ./...\ntest-data:\n\t./gen\n' > Makefile
+save "rule: Always make test data small" "scope: team"; says "Saved in"
+save "rule: Check with \`make test\`" "scope: team"; says "the \`test\` target in Makefile"
+save "rule: Run make test-data once" "scope: team"; says "the \`test-data\` target in Makefile"
+
+start "the nearest file is the one to name, and other kinds of command files"
+mkdir -p api; printf '{"scripts": {"test": "mocha"}}\n' > packages/legacy/package.json
+printf '[tool.poe.tasks]\ntest = "pytest -q"\n' > api/pyproject.toml
+printf '{"scripts":{"check":["phpcs","phpunit"]}}\n' > composer.json
+save "rule: Run npm test often" "scope: team" "folder: packages/legacy"; says "in packages/legacy/package.json"
+save "rule: Use pytest -q for the tests" "scope: team" "folder: api"; says "the \`test\` command in api/pyproject.toml"
+save "rule: Run composer check often" "scope: team"; says "the \`check\` script in composer.json"
+
+# --- Which way to enforce ---
+start "always, everywhere, a tool's command: a permission rule, and the hook says why"
+save "rule: Install packages with pnpm, never npm" "scope: team" "why: CI" "blocks: npm install, npm ci"
+says "Enforced by permission rules in .claude/settings.json"; has "$settings" '"Bash(npm install *)"'; has "$settings" '"deny"'
+has "$rules" "permission: deny Bash(npm ci *)"; hasnt CLAUDE.md "blocks"
+stops "npm install left-pad"; valid; says "Install packages with pnpm, never npm."; says "the permission rule Bash(npm install *) in .claude/settings.json"
+stops "cd packages/legacy && npm ci"; lets "pnpm install"; lets "git commit -m 'never npm install'"
+lets "remember-rule <<'RULE'
+rule: npm install
+RULE"
+
+start "settings that are there already stay as they are"
+mkdir -p .claude; printf '{\n  "model": "x",\n  "permissions": {\n    "deny": ["Bash(npm ci *)"]\n  }\n}\n' > "$settings"
+save "rule: Never npm" "scope: team" "why: CI" "blocks: npm install, npm ci"; has "$settings" '"deny": ["Bash(npm install *)", "Bash(npm ci *)"]'; has "$settings" '"model": "x"'
+save "ended: Never npm" "ended-why: moved"; has "$settings" '"deny": ["Bash(npm ci *)"]'; hasnt "$settings" "npm install"; [ ! -e "$rules" ] && ok || bad "no command rules should be left"
+
+start "settings that can't be changed: the hook does it"
+mkdir -p .claude; printf '{ broken' > "$settings"
+save "rule: Never npm" "scope: team" "why: CI" "blocks: npm install"; says "Enforced by a hook"; has "$settings" '{ broken'; stops "npm install"
+
+start "a command of the project: the hook, however it is started"
+save "rule: Never run the \`deploy\` script in package.json without asking" "scope: team" "why: outage" "asks: npm run deploy"
+says "Enforced by a hook of this plugin"; has "$rules" "asks: deploy in package.json"; [ ! -e "$settings" ] && ok || bad "no settings expected"
+asks "npm run deploy"; valid; says "wants your OK"
+asks "yarn deploy"; asks "pnpm run deploy --dry"; asks "./deploy.sh prod"; asks "npm run release"; asks "true && (cd packages/.. && npm run deploy)"
+lets "npm run lint"; lets "echo npm run deploy"
+
+start "options, an end, a folder or a condition: the hook"
+save "rule: Never force-push" "scope: team" "why: x" "blocks: git push --force, git push -f"; says "Enforced by a hook"
+stops "git push origin main --force"; stops "git push -uf"; lets "git push"; lets "git push --force-with-lease"
+save "rule: No npm installs" "scope: team" "why: freeze" "until: 2999-01-01" "blocks: npm install"; says "Enforced by a hook"; stops "npm install"
+sed -i.bak 's/2999-01-01/2020-01-01/' CLAUDE.md; hook prompt; lets "npm install"
+save "rule: No yarn" "scope: team" "why: x" "folder: packages/legacy" "blocks: yarn"; lets "yarn"; stops "cd packages/legacy; yarn"; cwd="$PWD/packages/legacy" stops "yarn add x"
+save "rule: No migrations" "scope: team" "why: x" "applies: only against production" "blocks: knex migrate:latest"; asks "npx knex migrate:latest"; says "only against production"
+
+start "something has to run well before something else"
+save "rule: Run the \`test\` script in package.json before you commit" "scope: team" "why: CI" "before: git commit" "run-first: npm test"
+says "before \`git commit\`, \`test\` in package.json has to end well"
+echo 2 > app.js
+stops "git commit -am x"; says "the \`test\` script in package.json: it has not ended well here yet"
+ran "npm test | tail -5"; stops "git commit -am x"
+ran "npm test -- src/one.test.js"; stops "git commit -am x"
+lets "npm test && git commit -am x"; stops "npm test; git commit -am x"
+ran "npm test"; lets "git commit -am x"
+touch -t 203001010000 app.js; stops "git commit -am x"; says "app.js changed after it last ran"
+git checkout -q app.js; rm -f app.js.bak; git add -A; git commit -qm x; echo "- Other." >> CLAUDE.md; lets "git commit -am 'only rules'"
+
+start "before finishing"
+save "rule: Lint after each change" "scope: team" "why: x" "before: finishing" "run-first: npm run lint"
+hook start '{"source":"startup"}'; hook finishing '{"stop_hook_active":false}'; silent "nothing changed"
+echo 2 > new.js; touch -t 203001010000 new.js; hook finishing '{"stop_hook_active":false}'; says '"decision":"block"'; says "the \`lint\` script in package.json"; valid
+hook finishing '{"stop_hook_active":true}'; silent "asked once"
+touch new.js; ran "npm run lint"; hook finishing '{"stop_hook_active":false}'; silent "it ran"
+
+start "what doesn't go together is refused"
+save "rule: A" "before: git commit"; says "run-first: too"
+save "rule: A" "run-first: npm test"; says "before: too"
+save "rule: A" "asks: npm run depoy"; says "package.json has no 'depoy'. It has: test, lint, deploy, release"
+save "rule: A" "blocks: npm i | tee x"; says "one command at a time"
+save "rule: A" "blocks: curl -H sk-""abcdefghijklmnop1234"; says "secret"; hasnt CLAUDE.md "- A"
+
+# --- What enforces a rule goes with it ---
+start "it moves with the rule, from one developer to the team"
+save "rule: Never npm" "blocks: npm install"; has .claude/settings.local.json "npm install"; has .claude/command-rules.local.txt "Never npm"
+git status --short | grep -q . && bad "personal files should be ignored" || ok
+save "rule: Never npm" "scope: team" "why: CI"; has "$settings" "npm install"; has "$rules" "Never npm"
+[ ! -e .claude/settings.local.json ] && [ ! -e .claude/command-rules.local.txt ] && ok || bad "nothing personal should be left"
+
+start "it changes with the rule: a folder, a new wording, other commands"
+save "rule: Never npm" "scope: team" "why: CI" "blocks: npm install"
+save "old: Never npm" "old-folder: packages/legacy"; says "Enforced by a hook"; [ ! -e "$settings" ] && ok || bad "the permission rule should go"; lets "npm install"; stops "npm --prefix packages/legacy install"
+save "old: Never npm" "old-rule: Never npm in here"; has "$rules" "rule: Never npm in here."; stops "cd packages/legacy && npm install"
+save "old: Never npm" "blocks: npm ci"; lets "cd packages/legacy && npm install"; stops "cd packages/legacy && npm ci"
+save "old: Never npm" "blocks: none"; says "No longer enforced"; lets "cd packages/legacy && npm ci"; has packages/legacy/CLAUDE.md "Never npm in here."
+
+start "a new wording of a rule that nothing enforces yet: Claude is told to see to it, once enforced not again"
+save "rule: Run the \`test\` script in package.json before a commit" "scope: team" "why: x"; says "Nothing enforces this rule yet"
+save "old: Run the \`test\`" "old-rule: Run the \`lint\` script in package.json before a commit"; says "with old: and words from it"
+save "old: Run the \`lint\`" "before: git commit" "run-first: npm run lint"; says "commit them together"; not_says "Nothing enforces"
+save "old: Run the \`lint\`" "old-rule: Run the \`lint\` script in package.json before each commit"; not_says "Nothing enforces"; echo 2 > app.js; stops "git commit -am x"
+save "old: Run the \`lint\`" "old-until: 2999-01-01"; not_says "Nothing enforces"
+
+start "replaced: the old one is no longer enforced"
+save "rule: Never npm" "scope: team" "why: CI" "blocks: npm install"
+save "rule: Never pnpm" "scope: team" "why: CI" "blocks: pnpm" "replaces: Never npm"; hasnt "$settings" "(npm install"; has "$settings" "(pnpm *)"; lets "npm install"; stops "pnpm i"
+
+start "a rule removed by hand: nothing is stopped by the hook, and the next session says what is left"
+save "rule: Never npm" "scope: team" "why: CI" "blocks: npm install"; printf '# Shop\n' > CLAUDE.md
+session; says "what enforced them is still there"; says "- Never npm."
+save "rule: Other" "scope: team" "why: x"; has "$settings" "npm install"
+save "tidy: yes"; says "No longer enforced: Never npm."; [ ! -e "$settings" ] && ok || bad "the permission rule should go"; session; silent
+
+# --- The commands changed ---
+start "at the start: a changed command next to the rule about it"
+printf '%s\n' '- Run the `test` script in package.json; it needs jest 29. (Julia, 2026-01-02)' '- Short answers. (Sam, 2026-01-02)' >> CLAUDE.md; commit rules; session; silent
+sed -i.bak 's/jest --ci/vitest run/' package.json; rm package.json.bak; commit "Move to Vitest"; session
+says "- \`test\` was: jest --ci"; says "now: vitest run"; says '"Move to Vitest"'; says "Rule in CLAUDE.md: Run the \`test\` script"; says "it names this command"; not_says "Short answers"; says "Update it"
+session; silent "checked"
+
+start "renamed, gone, new; not committed, and no rule: one line, nothing to ask"
+sed -i.bak 's/"lint"/"check"/; s/"test": "jest --ci",/"e2e": "playwright",/' package.json; rm package.json.bak; session
+says "\`lint\` is now called \`check\`"; says "\`test\` is gone; it was: jest --ci"; says "\`e2e\` is new"; says "not committed yet"; says "There is nothing to ask"
+commit x; session; silent "the same, committed"
+
+start "what a rule enforces counts, also when its words don't name the command"
+save "rule: Ask before anything goes live" "scope: team" "why: x" "asks: npm run deploy"; commit x; session
+sed -i.bak 's/"deploy"/"ship"/' package.json; rm package.json.bak; commit "Rename"; session
+says "\`deploy\` is now called \`ship\`"; says "Ask before anything goes live"; says "what it enforces is about this command"
+save "old: Ask before" "asks: npm run ship"; asks "npm run ship"
+
+start "the first check starts from when the rules were last changed"
+printf '%s\n' '- The `lint` script in package.json is slow.' >> CLAUDE.md; commit rules; rm -rf .git/never-say-it-twice
+sed -i.bak 's/eslint \./biome check/' package.json; rm package.json.bak; commit "Biome"; session; says "- \`lint\` was: eslint ."; says "The \`lint\` script in package.json is slow"
+
+start "another branch and back: nothing new"
+git checkout -qb other; sed -i.bak 's/eslint \./biome check/' package.json; rm package.json.bak; commit "Biome"; session; says "biome check"
+git checkout -q main; session; silent "seen before"; git checkout -q other; session; silent "seen before"
+
+start "a session that was closed at once loses nothing"
+sed -i.bak 's/eslint \./biome check/' package.json; rm package.json.bak; commit "Biome"; hook start; says "biome check"; hook start; says "biome check"
+
+start "a file that isn't valid JSON for a moment: nothing is gone"
+cp package.json ../keep; printf '{ "scripts": {' > package.json; session; silent; cp ../keep package.json; session; silent
+
+start "before a command: held back once if a rule is about the command that runs"
+printf '%s\n' '- Run the `test` script in package.json; it needs jest. (Julia, 2026-01-02)' >> CLAUDE.md; commit x; session
+hook start; hook prompt; sed -i.bak 's/jest --ci/vitest run/' package.json; rm package.json.bak
+before "npm test" ',"agent_id":"a1"'; silent "a helper agent can't ask"
+stops "npm test"; says "held back"; says "it needs jest"; valid; before "npm test"; silent "not twice"
+hook finishing; session; silent "already shown"
+
+start "before another command: said after the task"
+printf '%s\n' '- Run the `test` script in package.json; it needs jest. (Julia, 2026-01-02)' >> CLAUDE.md; commit x; session
+hook prompt; sed -i.bak 's/jest --ci/vitest run/' package.json; rm package.json.bak
+before "ls"; says '"additionalContext"'; says "after the task"; not_says permissionDecision; before ls; silent
+
+# --- A command failed ---
+start "a failure: the command, the rules, the permission rules, and what to do"
+printf '%s\n' '- The `test` script in package.json needs the database. (Julia, 2026-01-02)' '- Short answers.' >> CLAUDE.md
+fails "npm test"; valid; says "It runs \`test\` from package.json: jest --ci"; says "needs the database"; not_says "Short answers"; says "**a permission rule**"
+fails "npm test"; says "failed here 2 times now"; says "as you were told at the first failure"; session_id=s2 fails "npm test"; says "**a permission rule**"
+fails "npm run tests"; says "package.json has no \`tests\`. It has: test, lint, deploy, release"
+fails "ls nowhere"; silent "not about the project"; fails "python x.py"; says "a command failed"
+about failed "npm test" ',"error":"x","is_interrupt":true'; silent "the developer stopped it"; about failed "npm test" ',"error":"x","agent_id":"a"'; silent "a helper agent"
+
+start "a failure that looks like success"
+ran "npm test | tail -3" "npm error Lifecycle script failed"; says "its output shows that something in it failed"; valid
+ran "npm test" "all good"; silent
+
+start "a permission rule that this plugin didn't make"
+mkdir -p .claude; printf '{"permissions":{"deny":["Bash(terraform *)"]}}' > "$settings"
+before "terraform apply"; says "Bash(terraform *) in .claude/settings.json"; says "No saved rule says why"; not_says permissionDecision; valid
+
+# --- Nothing is kept that shouldn't be ---
+start "no command and no secret in the notes, and the repo stays as it is"
+sed -i.bak 's/jest --ci/API_TOKEN=hunter2hunter2 jest/' package.json; rm package.json.bak; commit "x"
+printf '%s\n' '- The `test` script in package.json is slow.' >> CLAUDE.md; commit y; hook start; not_says hunter2; hook prompt; before "npm test"; fails "npm test"; says "[hidden]"; not_says hunter2; hook finishing
+out="$(grep -rl -e hunter2 -e eslint .git/never-say-it-twice)"; silent "no command in the notes"
+git status --short | grep -q . && bad "the repo should be as it was" || ok
+
+start "outside git"
+rm -rf .git; save "rule: Never npm" "scope: team" "why: x" "blocks: npm install"; hook start; silent; stops "npm install"
+save "rule: Test before deploys" "scope: team" "why: x" "before: npm run deploy" "run-first: npm test"; stops "npm run deploy"; ran "npm test"; lets "npm run deploy"; [ ! -e .git ] && ok || bad "no .git expected"
+
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]
