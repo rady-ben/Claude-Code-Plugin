@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Finds and reads the rules that are saved already. Used by bin/remember-rule and hooks/watch-for-changes, which set
+# Finds and reads the rules that are saved already. Used by the commands in bin and the hooks, which set
 # $root, the project's top folder, before they call anything here.
 
 S=$'\x1f'  # separates columns in the temporary files; never part of a rule
@@ -7,6 +7,8 @@ config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 everywhere="$config/CLAUDE.md"
 skip=(-name node_modules -o -name .git -o -name vendor -o -name .venv -o -name dist -o -path '*/.claude/worktrees')
 depth=8
+
+view() { echo "$1"; }  # view FILE: where to read it; staging.sh has another one, for changes that aren't written yet
 
 team_file() {  # team_file FOLDER
   if [ ! -e "$1/CLAUDE.md" ] && [ -f "$1/.claude/CLAUDE.md" ]; then echo "$1/.claude/CLAUDE.md"; else echo "$1/CLAUDE.md"; fi
@@ -60,6 +62,16 @@ rule_items() {
       /^[[:space:]]*$/ || /^#/ || /^[[:space:]]*<!--/ || (paragraphs && /^[[:space:]]*@[^[:space:]]+[[:space:]]*$/) { flush(); next }
       start { sub(/^[[:space:]]+/, ""); text = text " " $0; end = NR; next }
       paragraphs { start = end = NR; under = 0; bullet = ""; text = $0 }
-      END { flush() }' "$f"
+      END { flush() }' "$(view "$f")"
   done
+}
+
+# state_of_project: the folder for what the plugin keeps about this project, on this computer only. Run it in $root.
+# With "shared", one folder for all git worktrees of the project.
+state_of_project() {
+  local at
+  if at="$(command git rev-parse --absolute-git-dir 2>/dev/null)"; then
+    if [ "${1:-}" = shared ]; then at="$(cd "$(command git rev-parse --git-common-dir)" && pwd -P)"; fi
+    echo "$at/never-say-it-twice"
+  else echo "$config/never-say-it-twice/projects/$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"; fi
 }

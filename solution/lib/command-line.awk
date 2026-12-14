@@ -10,6 +10,7 @@
 #                                     name, but with what it runs)
 #   missing, file, name               one that isn't there
 #   words, the command                each command on the line itself, without sudo and the like
+#   writes, file                      a file of the project that the line itself changes: > file, tee, sed -i, cp, mv, rm...
 #   hit, guard number, sure, passed   a guard that the line meets. sure: if the line ends well, this command did too.
 #                                     passed: the guards met earlier on the line, if this only runs when they ended well.
 BEGIN { S = "\037"; sq = "\047"; folder = place(from == "" ? root : from, "") }
@@ -30,6 +31,29 @@ function place(p, dir,    part, n, i, out) {
   return out
 }
 function within(dir, top) { return top == "" ? 1 : dir == top || index(dir, top "/") == 1 }
+
+function writes(p, dir) {
+  if (p == "" || p ~ /[$`]/ || (p = place(p, dir)) == "//" || p == "" || (p in written)) return
+  written[p] = 1; print "writes" S p
+}
+function file_command(b, m, dir,    a, f, i, n, x, t, last) {  # a command that changes the files it is given
+  for (i = 1; i <= m; i++) a[i] = b[i]
+  t = a[1]; if (t == "git" && a[2] ~ /^(mv|rm)$/) { t = a[2]; a[2] = "-" }
+  if (t !~ /^(tee|touch|truncate|rm|unlink|rmdir|mv|cp|ln|install|sed|gsed|perl)$/) return
+  if (t ~ /^(sed|gsed|perl)$/) { last = 0; for (i = 2; i <= m; i++) { if (a[i] ~ /^(-[A-Za-z]*i|--in-place)/) last = 1; if (a[i] ~ /^-[A-Za-z]*[ef]$/) n = 1 }; if (!last) return }
+  x = 0
+  for (i = 2; i <= m; i++) {
+    if (a[i] == "" || (a[i] ~ /^-/ && a[i] != "-")) { if (a[i] ~ /^-[A-Za-z]*[ef]$/ && t ~ /^(sed|gsed|perl)$/) i++; continue }
+    if (a[i] == "-") continue
+    if (t ~ /^(sed|gsed|perl)$/ && !n) { n = 1; continue }  # the script
+    f[++x] = a[i]
+  }
+  if (t ~ /^(cp|ln|install|mv)$/) {
+    if (x < 2) return
+    last = f[x]; writes(last, dir)
+    for (i = 1; i < x; i++) { if (t == "mv") writes(f[i], dir); n = f[i]; sub(/\/+$/, "", n); sub(/.*\//, "", n); if (n != "" && n != "." && last !~ /^\/dev\//) writes(last "/" n, dir) }
+  } else for (i = 1; i <= x; i++) writes(f[i], dir)
+}
 
 # --- The line ---
 function inner(ch, n, i,    deep, quote) {  # from $( or a backtick on: got is what is in it; returns where it ends
@@ -66,7 +90,7 @@ function read_line(text, dir, depth,    ch, n, i, c, w, has, word, k, op, skip, 
     if (c == "#" && !has) { while (i <= n && ch[i] != "\n") i++; i--; continue }
     if (c == "<" || c == ">" || (c == "&" && ch[i + 1] == ">")) {  # to or from a file
       if (w ~ /^[0-9]+$/) { w = ""; has = 0 }
-      if (has) { if (skip) skip = 0; else word[++k] = w; w = ""; has = 0 }
+      if (has) { if (skip) { if (skip == 2 && !expanding) writes(w, dir); skip = 0 } else word[++k] = w; w = ""; has = 0 }
       if (c != "&" && ch[i + 1] == "(") { i = inner(ch, n, i); t = got; read_line(t, dir, depth + 1); w = "$"; has = 1; continue }
       if (c == "<" && ch[i + 1] == "<" && ch[i + 2] != "<") {  # text that follows on the next lines
         i += 2; if (ch[i] == "-") i++
@@ -74,12 +98,13 @@ function read_line(text, dir, depth,    ch, n, i, c, w, has, word, k, op, skip, 
         for (t = ""; i <= n && ch[i] !~ /[ \t\n;&|)]/; i++) if (ch[i] != "\"" && ch[i] != sq && ch[i] != "\\") t = t ch[i]
         stop[++stops] = t; i--; continue
       }
-      while (ch[i + 1] ~ /^[<>&|]$/) i++
-      skip = 1; continue
+      op = c == "<" ? 1 : 2
+      while (ch[i + 1] ~ /^[<>&|]$/) { i++; if (ch[i] == "&" && c != "&") op = 1 }  # 2>&1 is no file
+      skip = op; continue
     }
-    if (c == " " || c == "\t") { if (has) { if (skip) skip = 0; else word[++k] = w; w = ""; has = 0 }; continue }
+    if (c == " " || c == "\t") { if (has) { if (skip) { if (skip == 2 && !expanding) writes(w, dir); skip = 0 } else word[++k] = w; w = ""; has = 0 }; continue }
     if (c !~ /[\n;&|()]/) { w = w c; has = 1; continue }
-    if (has) { if (skip) skip = 0; else word[++k] = w; w = ""; has = 0 }
+    if (has) { if (skip) { if (skip == 2 && !expanding) writes(w, dir); skip = 0 } else word[++k] = w; w = ""; has = 0 }
     skip = 0; op = i > n ? "end" : c
     if ((c == "&" || c == "|") && ch[i + 1] == c) { op = c c; i++ }
     if (k) { dir = one(word, k, dir, op, depth); k = 0 }
@@ -126,6 +151,7 @@ function one(word, k, dir, op, depth,    a, m, s, w, i, t) {
   return dir
 }
 function plain(a, m, dir, depth,    v, n, i, w, t, b, k, any, file, name) {
+  if (!expanding) file_command(a, m, dir)
   t = a[1]; n = 0; any = 0; file = ""
   for (i = 1; i <= m; i++) {  # v: without the options that say where it runs
     w = a[i]

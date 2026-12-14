@@ -1,5 +1,5 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "Notices the rules you mention while working with Claude and saves them in the right file, the team's CLAUDE.md or your own, for the whole project or only the module they are about, with who said it, when, why and when it ends. Asks you what to do when a saved rule no longer fits the project. Asks you what to do when a new rule contradicts a saved one. Enforces rules about commands, notices when the commands in package.json, Makefile and the like change, and finds the cause when one fails."
+  "description": "Notices the rules you mention while working with Claude and saves them in the right file, the team's CLAUDE.md or your own, for the whole project or only the module they are about, with who said it, when, why and when it ends. Asks you what to do when a saved rule no longer fits the project. Asks you what to do when a new rule contradicts a saved one. Enforces rules about commands, notices when the commands in package.json, Makefile and the like change, and finds the cause when one fails. Has Claude fix code that breaks a rule, and when a rule keeps being broken, asks you whether to enforce it, reword it or archive it. Shows you every change to rules and settings before it makes it."
 }

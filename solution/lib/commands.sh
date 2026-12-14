@@ -40,33 +40,46 @@ settings_of() {  # settings_of team|personal|everywhere
   case "$1" in team) echo "$root/.claude/settings.json" ;; personal) echo "$root/.claude/settings.local.json" ;; *) echo "$config/settings.json" ;; esac
 }
 in_settings() {  # in_settings FILE LIST: the permission rules in its "deny" or "ask" list
-  [ -f "$1" ] || return 0
-  LC_ALL=C awk -f "$lib/json.awk" "$1" |
+  local at; at="$(view "$1")"
+  [ -f "$at" ] || return 0
+  LC_ALL=C awk -f "$lib/json.awk" "$at" |
     LC_ALL=C awk -F '\037' -v list="$2" '$3 == "string" && index($2, "permissions\036" list "\036") == 1 { gsub(/\\"/, "\"", $7); gsub(/\\\\/, "\\", $7); print $7 }'
 }
-change_settings() {  # change_settings FILE add|remove LIST RULE
-  local made='' code
-  if [ ! -s "$1" ]; then
+change_settings() {  # change_settings FILE add|remove LIST RULE: in the copy that staging.sh keeps until it is written
+  local at code
+  if [ ! -s "$(view "$1")" ]; then
     [ "$2" = add ] || return 0
-    { mkdir -p "${1%/*}" && echo '{}' > "$1"; } 2>/dev/null || return 1
-    made=yes
+    at="$(stage "$1")"; echo '{}' > "$at"
   fi
-  LC_ALL=C awk -f "$lib/json.awk" "$1" > "$tmp/values"
-  VALUE="$4" LC_ALL=C awk -v "job=$2" -v "list=$3" -f "$lib/settings.awk" "$tmp/values" "$1" > "$tmp/settings" && code=0 || code=$?
+  can_write "$1" || return 1
+  at="$(stage "$1")"
+  LC_ALL=C awk -f "$lib/json.awk" "$at" > "$tmp/values"
+  VALUE="$4" LC_ALL=C awk -v "job=$2" -v "list=$3" -f "$lib/settings.awk" "$tmp/values" "$at" > "$tmp/settings" && code=0 || code=$?
   [ "$code" != 4 ] || return 0
-  if [ "$code" != 0 ]; then [ -z "$made" ] || rm -f "$1"; return 1; fi
-  if [ "$(cat "$tmp/settings")" = '{}' ] && ! command git -C "$root" ls-files --error-unmatch -- "$1" > /dev/null 2>&1; then rm -f "$1"; return 0; fi
-  cat "$tmp/settings" 2>/dev/null > "$1"
+  [ "$code" = 0 ] || return 1
+  if [ "$(cat "$tmp/settings")" = '{}' ] && ! command git -C "$root" ls-files --error-unmatch -- "$1" > /dev/null 2>&1; then drop "$1"; return 0; fi
+  cat "$tmp/settings" > "$at"
 }
 
 # --- What enforces which rule -------------------------------------------------------------------------------------
-# One small text file beside the settings. Each block is one rule, as it is in the instruction file, and what it does:
+# One small text file beside the settings. Each block is one rule, as it is in the instruction file, what kind it is, what
+# breaks it, and whether that is stopped:
 #   rule: Install packages with pnpm, never npm.
+#   kind: action                            what Claude does: the files it changes, the commands it runs; or
+#   kind: style, mechanical                 how the code looks, and a pattern can tell; or
+#   kind: style, judgment                   only someone who reads the code can tell
 #   blocks: npm install                     never runs
 #   asks: deploy in package.json            runs only after the developer said yes
 #   before: git commit                      runs only once each "first:" ran well after the last change; or
 #   before: finishing                         Claude is done only then
 #   first: test in package.json
+#   protects: src/checkout/                 Claude doesn't change these files
+#   forbids: style=[{]                      code that Claude doesn't write (an extended regular expression, for one line)
+#   in: *.tsx                               the files that forbids or the judgment is about
+#   instead: Use a class from theme.css.    what Claude should do, said when it is stopped
+#   until-merged: redesign                  the rule is over once this branch is merged
+#   enforced: yes                           stopped before it happens. "no": only counted when it happens. Without this line,
+#                                           commands are stopped, and files and code are counted
 #   permission: deny Bash(npm install *)    the permission rule that was added for it; without one, the plugin's hook does it
 enforced_file() {  # enforced_file team|personal|everywhere
   case "$1" in
@@ -77,12 +90,40 @@ enforced_file() {  # enforced_file team|personal|everywhere
 enforced() {  # one line for each line in those files: team|personal|everywhere, number of the block, rule, what, value
   local kind f
   for kind in team personal everywhere; do
-    f="$(enforced_file "$kind")"
+    f="$(view "$(enforced_file "$kind")")"
     [ ! -f "$f" ] || awk -v kind="$kind" -v S="$S" '
       { sub(/\r$/, "") }
       /^rule: / { block++; rule = substr($0, 7); next }
-      block && match($0, /^(blocks|asks|before|first|permission): /) { print kind S kind block S rule S substr($0, 1, RLENGTH - 2) S substr($0, RLENGTH + 1) }' "$f"
+      block && match($0, /^(kind|blocks|asks|before|first|protects|forbids|in|instead|until-merged|enforced|permission): /) { print kind S kind block S rule S substr($0, 1, RLENGTH - 2) S substr($0, RLENGTH + 1) }' "$f"
   done
+}
+merged_branch() {  # merged_branch BRANCH: is it merged in the main branch?
+  local into tip
+  for into in "$(command git symbolic-ref -q --short refs/remotes/origin/HEAD)" origin/main origin/master main master; do
+    [ -n "$into" ] && command git rev-parse -q --verify "$into^{commit}" || continue
+    if command git log -n 2000 --merges --format=%s "$into" | B="$1" awk '
+      { s = $0; b = ENVIRON["B"]; if (index(s, "Merge branch \047" b "\047") == 1 || index(s, "Merge remote-tracking branch \047origin/" b "\047") == 1) found = 1
+        if (s ~ /^Merge pull request #[0-9]+ from /) { sub(/^Merge pull request #[0-9]+ from [^\/]*\//, "", s); if (s == b) found = 1 } }
+      END { exit !found }'; then return 0; fi
+    # Without a commit that says so: its last commit is in there, and not as one that the branch merely started from.
+    for tip in "$1" "origin/$1"; do
+      tip="$(command git rev-parse -q --verify "$tip^{commit}")" || continue
+      command git merge-base --is-ancestor "$tip" "$into" || continue
+      command git rev-list --first-parent "$into" | grep -qxF "$tip" || return 0
+    done
+  done > /dev/null 2>&1
+  return 1
+}
+in_force() {  # enforced, without the rules that a merged branch ended
+  local branch
+  enforced > "$tmp/all-enforced"
+  awk -F "$S" '$4 == "until-merged" { print $5 }' "$tmp/all-enforced" | sort -u | while IFS= read -r branch; do
+    if merged_branch "$branch"; then printf '%s\n' "$branch"; fi
+  done > "$tmp/merged"
+  awk -F "$S" '
+    pass == 1 { merged[$0] = 1; next }
+    pass == 2 { if ($4 == "until-merged" && ($5 in merged)) over[$2] = 1; next }
+    !($2 in over)' pass=1 "$tmp/merged" pass=2 "$tmp/all-enforced" pass=3 "$tmp/all-enforced"
 }
 # holding_rule: an awk condition: does the saved text T start with exactly the rule R?
 holding_rule='function holds_rule(T, R) { return T == R || (index(T, R " ") == 1 && substr(T, length(R) + 2) ~ /^(Applies: |Until: |Ticket: |Why: |\([^()]*, [0-9-]+\)$)/) }'
@@ -148,12 +189,14 @@ enforce_rules() {
   touch "$tmp/new-enforced" "$tmp/reworded" "$tmp/removed" "$tmp/about"
   enforced > "$tmp/was"
   [ -s "$tmp/was" ] || [ -s "$tmp/new-enforced" ] || return 0
-  rule_files > "$tmp/holders"
+  { rule_files; staged stage | grep -E '/(CLAUDE(\.local)?|AGENTS)\.md$' || true; } | awk '!seen[$0]++' | while IFS= read -r f; do
+    [ ! -f "$(view "$f")" ] || printf '%s\n' "$f"
+  done > "$tmp/holders"
   rule_items paragraphs < "$tmp/holders" | while IFS="$S" read -r f _ _ _ _ text; do
     at_top=0; if [ "$f" = "$everywhere" ] || [ "$(folder_of "$f")" = "$root" ]; then at_top=1; fi
     printf '%s\n' "$(kind_of "$f")$S$at_top$S$text"
   done > "$tmp/holding"
-  # kind, can it be a permission rule, rule, what, item
+  # kind, can it be a permission rule (the top folder, always), rule, what, item, does it always hold
   awk -F "$S" -v S="$S" "$holding_rule"'
     function add(rule, what, item, kind, by) { if (!((rule, what, item) in seen)) { seen[rule, what, item] = 1; n++; r[n] = rule; w[n] = what; i[n] = item; k[n] = kind; b[n] = by } }
     FILENAME != now { now = FILENAME }
@@ -174,8 +217,8 @@ enforce_rules() {
           rest = substr(text[t], length(r[j]) + 1); if (rest ~ /^ (Applies|Until): /) ends[kind[t]] = 1
         }
         found = 0
-        for (t in is) { found = 1; print t S (!(t in low) && !(t in ends)) S r[j] S w[j] S i[j] }
-        if (!found && !all && !(r[j] in gone) && k[j] != "") print k[j] S b[j] S r[j] S w[j] S i[j]
+        for (t in is) { found = 1; print t S (!(t in low) && !(t in ends)) S r[j] S w[j] S i[j] S !(t in ends) }
+        if (!found && !all && !(r[j] in gone) && k[j] != "") print k[j] S b[j] S r[j] S w[j] S i[j] S b[j]
       }
     }' "$tmp/reworded" "$tmp/removed" "$tmp/new-enforced" "$tmp/was" "$tmp/holding" > "$tmp/want"
 
@@ -184,8 +227,13 @@ enforce_rules() {
     awk -F "$S" -v kind="$kind" '$1 == kind' "$tmp/want" > "$tmp/mine"
     awk -F "$S" -v kind="$kind" '$1 == kind && $4 == "permission" { print $5 }' "$tmp/was" | sort -u > "$tmp/had"
     [ -s "$tmp/mine" ] || [ -f "$file" ] || continue
-    # Which of these a permission rule can do: a tool command, as it starts, always and everywhere.
-    awk -F "$S" -v S="$S" '($4 == "blocks" || $4 == "asks") && $2 == 1 && $5 ~ /^[A-Za-z0-9._][A-Za-z0-9._\/:@-]*( [A-Za-z0-9._\/:@][A-Za-z0-9._\/:@-]*)*$/ && $5 !~ / in / { print $3 S $5 S ($4 == "blocks" ? "deny" : "ask") " Bash(" $5 " *)" }' "$tmp/mine" > "$tmp/can"
+    # Which of these a permission rule can do, always and everywhere: a tool command, as it starts, or files by their path.
+    # One in the developer's own settings can't name the files of a project.
+    awk -F "$S" -v S="$S" -v kind="$kind" '
+      FILENAME == ARGV[1] && FNR == NR { if ($4 == "enforced") on[$3] = $5; next }
+      ($4 == "blocks" || $4 == "asks") && on[$3] != "no" && $2 == 1 && $5 ~ /^[A-Za-z0-9._][A-Za-z0-9._\/:@-]*( [A-Za-z0-9._\/:@][A-Za-z0-9._\/:@-]*)*$/ && $5 !~ / in / { print $3 S $5 S ($4 == "blocks" ? "deny" : "ask") " Bash(" $5 " *)" }
+      $4 == "protects" && on[$3] == "yes" && kind != "everywhere" && ($2 == 1 || ($6 == 1 && $5 ~ /\//)) && $5 ~ /^[A-Za-z0-9._\/*@+-]+$/ {
+        print $3 S $5 S "deny Edit(" ($5 ~ /\/./ || ($5 ~ /\/$/) ? "/" : "/**/") $5 ($5 ~ /\/$/ ? "**" : "") ")" }' "$tmp/mine" "$tmp/mine" > "$tmp/can"
     cut -d "$S" -f 3 "$tmp/can" | sort -u > "$tmp/need"
     { grep -vxF -f "$tmp/need" "$tmp/had" || true; } | while IFS= read -r permission; do
       change_settings "$settings" remove "${permission%% *}" "${permission#* }" || echo "Tell the developer: the permission rule ${permission#* } is no longer needed, but $(shown "$settings") could not be changed."
@@ -198,37 +246,69 @@ enforce_rules() {
       elif change_settings "$settings" add "$list" "${permission#* }"; then printf '%s\n' "$permission" >> "$tmp/ours"; fi
     done < "$tmp/need"
     if [ -s "$tmp/mine" ]; then
-      { mkdir -p "${file%/*}" && {
-        echo "# What the never-say-it-twice plugin enforces for the rules about commands in the instruction files. Each block is one"
-        echo "# rule. remember-rule writes this file: change the rule with it, and this follows."
+      if ! can_write "$file"; then echo "Tell the developer: $(shown "$file") can't be written, so the rule is saved but not enforced."; continue; fi
+      {
+        echo "# What the never-say-it-twice plugin knows about the rules in the instruction files: what breaks them, and what it stops."
+        echo "# Each block is one rule. remember-rule writes this file: change the rule with it, and this follows."
         awk -F "$S" -v S="$S" '
           FILENAME ~ /\/ours$/ { ours[$0] = 1; next }
           FILENAME ~ /\/can$/ { can[$1, $2] = $3; next }
           { if (!($3 in block)) order[++n] = $3
             block[$3] = block[$3] "\n" $4 ": " $5; p = can[$3, $5]
-            if (($4 == "blocks" || $4 == "asks") && p != "" && (p in ours)) permissions[$3] = permissions[$3] "\npermission: " p }
+            if (($4 == "blocks" || $4 == "asks" || $4 == "protects") && p != "" && (p in ours)) permissions[$3] = permissions[$3] "\npermission: " p }
           END { for (j = 1; j <= n; j++) print "\nrule: " order[j] block[order[j]] permissions[order[j]] }' "$tmp/ours" "$tmp/can" "$tmp/mine"
-      } > "$tmp/enforced-file" && cat "$tmp/enforced-file" > "$file"; } 2>/dev/null || { echo "Tell the developer: $(shown "$file") could not be written, so the rule is saved but not enforced."; continue; }
-    else rm -f "$file"; fi
+      } > "$(stage "$file")"
+    else drop "$file"; fi
     # Say it for the rules this was about.
     awk -F "$S" -v S="$S" -v settings="$(shown "$settings")" -v file="$(shown "$file")" -v kind="$kind" '
       FILENAME ~ /\/about$/ { about[$0] = 1; next }
       FILENAME ~ /\/ours$/ { ours[$0] = 1; next }
       FILENAME ~ /\/can$/ { can[$1, $2] = $3; next }
       !($3 in about) { next }
-      { name = "`" $5 "`"; if ($5 ~ / in /) sub(/ in /, "` in ", name) && sub(/`$/, "", name); p = can[$3, $5]
-        if (p != "" && (p in ours)) by[$4] = by[$4] (by[$4] ? ", " : "") name
-        else if ($4 == "before") before = before (before ? ", " : "") ($5 == "finishing" ? "Claude is done" : name)
-        else if ($4 == "first") first = first (first ? ", " : "") name
-        else hook[$4] = hook[$4] (hook[$4] ? ", " : "") name }
+      function more(list, name) { return list (list && name ? ", " : "") name }
+      { name = "`" $5 "`"; if ($4 !~ /^(protects|forbids)$/ && $5 ~ / in /) sub(/ in /, "` in ", name) && sub(/`$/, "", name); p = can[$3, $5] }
+      $4 == "kind" { type = $5; next }
+      $4 == "enforced" { on = $5; next }
+      $4 == "in" { where = more(where, name); next }
+      $4 == "until-merged" { branch = $5; next }
+      $4 == "instead" { next }
+      { if (p != "" && (p in ours)) by[$4] = more(by[$4], name)
+        else if ($4 == "before") before = more(before, $5 == "finishing" ? "Claude is done" : name)
+        else if ($4 == "first") first = more(first, name)
+        else hook[$4] = more(hook[$4], name) }
       END {
-        if (by["blocks"]) print "Enforced by permission rules in " settings ", because it always holds: never runs " by["blocks"] "."
-        if (by["asks"]) print "Enforced by permission rules in " settings ", because it always holds: needs the developer\047s OK for " by["asks"] "."
-        if (hook["blocks"]) print "Enforced by a hook of this plugin, because it depends on more than how the command starts: stops " hook["blocks"] "."
-        if (hook["asks"]) print "Enforced by a hook of this plugin, because it depends on more than how the command starts: needs the developer\047s OK for " hook["asks"] "."
-        if (before) print "Enforced by a hook of this plugin, because it depends on what ran before: before " before ", " first " has to end well."
-        if (before || by["blocks"] by["asks"] hook["blocks"] hook["asks"]) print "This is kept in " file ", which belongs with the rule" (kind == "team" ? ": commit them together." : ".")
+        commands = by["blocks"] by["asks"] hook["blocks"] hook["asks"] before; code = by["protects"] hook["protects"] hook["forbids"]
+        if (on == "no" && commands) print "Not stopped, only counted when Claude runs it: " more(hook["blocks"], hook["asks"]) "."
+        if (on != "no") {
+          if (by["blocks"]) print "Enforced by permission rules in " settings ", because it always holds: never runs " by["blocks"] "."
+          if (by["asks"]) print "Enforced by permission rules in " settings ", because it always holds: needs the developer\047s OK for " by["asks"] "."
+          if (hook["blocks"]) print "Enforced by a hook of this plugin, because it depends on more than how the command starts: stops " hook["blocks"] "."
+          if (hook["asks"]) print "Enforced by a hook of this plugin, because it depends on more than how the command starts: needs the developer\047s OK for " hook["asks"] "."
+          if (before) print "Enforced by a hook of this plugin, because it depends on what ran before: before " before ", " first " has to end well."
+        }
+        if (on == "yes") {
+          if (by["protects"]) print "Enforced by permission rules in " settings ", because it always holds: Claude can\047t change " by["protects"] ". Claude Code says only that it is denied by the permission settings: this rule is why."
+          if (hook["protects"]) print "Enforced by a hook of this plugin, because it depends on more than the path: Claude can\047t change " hook["protects"] "."
+          if (hook["forbids"]) print "Enforced by a hook of this plugin, which reads the code before it is written: stops " hook["forbids"] (where ? " in " where : "") "."
+          if (type ~ /judgment/ && !code && !commands) print "Only judgment can tell whether this rule is broken, so it can\047t be blocked reliably. Instead, a hook of this plugin shows Claude the rule just before it changes " (where ? where : "a file") "."
+        } else {
+          if (code) print "Not stopped, only checked after Claude changes a file, and counted: " more(more(by["protects"], hook["protects"]), hook["forbids"]) (where ? " in " where : "") "."
+          if (type ~ /judgment/ && !code && !commands && where) print "Claude checks its own changes against this rule, in " where "."
+        }
+        if (branch) print "It is over once the branch `" branch "` is merged: nothing is stopped or counted after that."
+        if (type || commands || code) print "This is kept in " file ", which belongs with the rule" (kind == "team" ? ": commit them together." : ".")
       }' "$tmp/about" "$tmp/ours" "$tmp/can" "$tmp/mine"
   done
-  awk -F "$S" 'FILENAME ~ /\/want$/ { there[$3] = 1; next } FILENAME ~ /\/reworded$/ { renamed[$1] = 1; next } !($3 in there) && !($3 in renamed) && !seen[$3]++ { print "No longer enforced: " $3 }' "$tmp/want" "$tmp/reworded" "$tmp/was"
+  # Rules that were stopped before and no longer are.
+  awk -F "$S" '
+    function stops(what, value, on) { return what ~ /^(blocks|asks|before)$/ ? on != "no" : on == "yes" && (what ~ /^(protects|forbids)$/ || (what == "kind" && value ~ /judgment/)) }
+    FILENAME ~ /\/reworded$/ { renamed[$1] = 1; next }
+    { now = FILENAME ~ /\/want$/; if ($4 == "enforced") on[now, $3] = $5; line[++n] = $0; is_now[n] = now }
+    END {
+      for (i = 1; i <= n; i++) if (is_now[i]) { split(line[i], c, FS); if (stops(c[4], c[5], on[1, c[3]])) there[c[3]] = 1 }
+      for (i = 1; i <= n; i++) if (!is_now[i]) {
+        split(line[i], c, FS)
+        if (stops(c[4], c[5], on[0, c[3]]) && !(c[3] in there) && !(c[3] in renamed) && !seen[c[3]]++) print "No longer enforced: " c[3]
+      }
+    }' "$tmp/want" "$tmp/reworded" "$tmp/was"
 }

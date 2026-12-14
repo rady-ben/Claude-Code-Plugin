@@ -10,7 +10,8 @@
 #   watch-for-commands finishing   Claude is done: is there a check that a rule wants to have run by now?
 #
 # The commands are read from the project's own files each time (package.json, Makefile and the like: lib/commands.sh).
-# What each rule enforces is in .claude/command-rules.txt, which remember-rule writes.
+# What each rule enforces is in .claude/command-rules.txt, which remember-rule writes. The rules about files and code in
+# there are for watch-for-breaks.
 #
 # What it keeps, in .git/never-say-it-twice/, so on this computer only. No command is in there, only its name and a number
 # that changes when the command does:
@@ -30,37 +31,16 @@ here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
 . "$here/lib/commands.sh"
 today="$(date +%Y-%m-%d)"
 
-# --- What Claude Code sent ----------------------------------------------------------------------------------------
-unescape='
-  function unescape(t,    out, at, c, n) {
-    out = ""
-    while (at = index(t, "\\")) {
-      c = substr(t, at + 1, 1); out = out substr(t, 1, at - 1); n = 2
-      if (c == "n") out = out "\n"
-      else if (c == "t") out = out "\t"
-      else if (c == "u") {
-        c = tolower(substr(t, at + 2, 4)); n = 6
-        out = out (c == "0026" ? "&" : c == "003c" ? "<" : c == "003e" ? ">" : c == "0027" ? "\047" : c == "000a" ? "\n" : "?")
-      } else if (c !~ /[rbf]/) out = out c
-      t = substr(t, at + n)
-    }
-    return out t
-  }'
-read_input() {  # sets from, session and a few more; the command line goes in $tmp/line
-  printf '%s\n' "$input" > "$tmp/input"
-  LC_ALL=C awk -f "$lib/json.awk" "$tmp/input" | awk -F "$S" '$2 !~ /^tool_response\036.*\036/' > "$tmp/fields"
-  field "tool_input"$'\036'"command" | head -c 20000 > "$tmp/line"
-  from="$(cd "$(field cwd)" && pwd -P)" || from="$root"  # without links, like $root
-  session="$(field session_id)" agent="$(field agent_id)"
-}
-field() { NAME="$1" LC_ALL=C awk -F "$S" "$unescape"' $2 == ENVIRON["NAME"] { print unescape($7); exit }' "$tmp/fields"; }
-
 # --- What the rules enforce ---------------------------------------------------------------------------------------
 # One line for each thing: number, folder the rule holds in, what it is about, kind (blocks, asks, before, first), number
 # of the rule, what enforces it, last day, where else it holds, file the rule is in, the rule.
 note_guards() {
   mkdir -p "$state" || return
-  enforced > "$tmp/enforced"
+  # Only commands, and only those that are stopped: files, code and what is counted are for watch-for-breaks.
+  in_force | awk -F "$S" -v S="$S" '
+    { line[++n] = $0; if ($4 == "enforced") on[$2] = $5 }
+    END { for (i = 1; i <= n; i++) { split(line[i], c, S); if (on[c[2]] != "no" && c[4] ~ /^(blocks|asks|before|first|permission)$/ && c[5] !~ /^[a-z]+ Edit\(/) print line[i] } }' > "$tmp/enforced"
+  : > "$tmp/texts"
   if [ -s "$tmp/enforced" ]; then
     rule_files > "$tmp/files"
     rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ _ text; do
@@ -297,18 +277,20 @@ start() {
   cat "$tmp/now" > "$state/commands-pending"  # last: if this is cut short, the next start does it again
 }
 left_over() {  # permission rules made for a rule that is no longer in the instruction files
-  [ -s "$tmp/enforced" ] || return 0
-  awk -F "$S" -v S="$S" 'FILENAME == ARGV[1] { there[$10] = 1; next } !($3 in there) && !seen[$3]++ { print "- " $3 }' "$state/guards" "$tmp/enforced" > "$tmp/left-over"
+  enforced | awk -F "$S" -v S="$S" '$4 == "enforced" { on[$2] = $5 } { line[++n] = $0 } END { for (i = 1; i <= n; i++) { split(line[i], c, S); if (c[4] ~ /^(blocks|asks|before|permission)$/ ? on[c[2]] != "no" : on[c[2]] == "yes" && c[4] ~ /^(protects|forbids)$/) print c[3] } }' | awk '!seen[$0]++' > "$tmp/stopping"
+  [ -s "$tmp/stopping" ] || return 0
+  rule_files > "$tmp/files"
+  rule_items paragraphs < "$tmp/files" | cut -d "$S" -f 6- > "$tmp/there"
+  awk "$holding_rule"'
+    FILENAME == ARGV[1] { text[++n] = $0; next }
+    { for (i = 1; i <= n; i++) if (holds_rule(text[i], $0)) next; print "- " $0 }' "$tmp/there" "$tmp/stopping" > "$tmp/left-over"
   [ -s "$tmp/left-over" ] || return 0
   echo "never-say-it-twice: these rules are no longer in the instruction files, word for word, but what enforced them is still there:"
   head -10 "$tmp/left-over"
-  echo "If one was only reworded by hand, run remember-rule with old: (the new wording), the same wording in old-rule:, and what it blocks or asks. To take away what is left of the others, run: echo 'tidy: yes' | remember-rule"
+  echo "If one was only reworded by hand, run remember-rule with old: (the new wording), the same wording in old-rule:, and what it stops. To take away what is left of the others, run: echo 'tidy: yes' | remember-rule"
 }
 
 # --- Before a command ---------------------------------------------------------------------------------------------
-decide() {  # decide deny|ask < REASON
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":%s}}\n' "$1" "$(as_json)"
-}
 refusals() {  # what the permission rules in the settings refuse, in the form of guards: "npm install" from Bash(npm install *)
   local kind file rule
   for kind in team personal everywhere; do

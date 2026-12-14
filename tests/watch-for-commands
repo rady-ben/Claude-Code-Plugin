@@ -30,11 +30,13 @@ ran() { before "$1"; about after "$1" ",\"tool_response\":{\"stdout\":$(quoted "
 fails() { about failed "$1" ",\"error\":$(quoted "Exit code 1
 ${2:-it broke}"),\"is_interrupt\":false"; }
 commit() { git add -A && git commit -q --allow-empty -m "$1"; }
-save() {  # save "rule: ..." ...: the command, and again with the number it asks for
-  local number
+save() {  # save "rule: ..." ...: the command, and again with the numbers it asks for
+  local number yes lines=("$@")
   out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"
   number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
-  [ -z "$number" ] || out="$(printf '%s\n' "$@" "checked: $number" | "$cmd" 2>&1)"
+  [ -z "$number" ] || { lines=("$@" "checked: $number"); out="$(printf '%s\n' "${lines[@]}" | "$cmd" 2>&1)"; }
+  yes="$(printf '%s\n' "$out" | sed -n 's/.*one more line, confirmed: //p')"
+  [ -z "$yes" ] || out="$(printf '%s\n' "${lines[@]}" "confirmed: $yes" | "$cmd" 2>&1)"
   local said="$out"; hook prompt; out="$said"
 }
 ok() { passed=$((passed + 1)); }

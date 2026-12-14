@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Tests for solution/hooks/watch-for-breaks, solution/hooks/confirm-changes, solution/bin/rule-breaks, and for what breaks
+# and enforces a rule in solution/bin/remember-rule. Run: tests/watch-for-breaks
+# Each case gets its own throwaway project and its own fake ~/.claude, so nothing of yours is touched.
+set -uo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+hooks="$here/solution/hooks" cmd="$here/solution/bin/remember-rule" breaks="$here/solution/bin/rule-breaks"
+top="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$top"' EXIT
+passed=0 failed=0 n=0 out='' calls=0
+
+start() {  # start "what this case shows": a fresh project
+  n=$((n + 1)) name="$1"
+  export HOME="$top/$n/home" CLAUDE_CONFIG_DIR="$top/$n/home/.claude" CLAUDE_PROJECT_DIR="$top/$n/shop"
+  mkdir -p "$CLAUDE_CONFIG_DIR" "$CLAUDE_PROJECT_DIR/src/checkout" "$CLAUDE_PROJECT_DIR/src/lib"
+  cd "$CLAUDE_PROJECT_DIR" || exit 1
+  git init -q -b main . && git config user.name Sam && git config user.email sam@example.com
+  printf 'export default function Old() {\n  return <p style={{ color: 1 }}>x</p>;\n}\n' > src/Old.tsx
+  echo 'let pay = 1' > src/checkout/pay.ts; printf '# Shop\n' > CLAUDE.md
+  git add -A && git commit -qm "First version"
+  prompt
+}
+json() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
+hook() { out="$(printf '%s' "$2" | "$hooks/watch-for-breaks" "$1" 2>&1)"; }
+prompt() { hook start '{}'; hook prompt '{"session_id":"s1"}'; }
+call() {  # call EVENT TOOL INPUT-JSON
+  local mode=before; [ "$1" = PreToolUse ] || mode=after
+  hook "$mode" "{\"session_id\":\"s1\",\"cwd\":$(json "$PWD"),\"hook_event_name\":\"$1\",\"tool_name\":\"$2\",\"tool_use_id\":\"t$calls\",\"tool_input\":$3}"
+}
+does() {  # does TOOL INPUT-JSON: before, the thing itself, and after. Stops where the plugin stops it; out is the last answer
+  calls=$((calls + 1))
+  call PreToolUse "$1" "$2"
+  case "$out" in *'"deny"'*) return ;; esac
+  early="$out"
+  python3 - "$1" "$2" <<'PY'
+import json, os, subprocess, sys
+tool, i = sys.argv[1], json.loads(sys.argv[2])
+if tool == "Bash": subprocess.run(i["command"], shell=True, capture_output=True)
+elif tool == "Write":
+    os.makedirs(os.path.dirname(i["file_path"]), exist_ok=True); open(i["file_path"], "w").write(i["content"])
+elif tool == "Edit":
+    t = open(i["file_path"]).read(); assert i["old_string"] in t; open(i["file_path"], "w").write(t.replace(i["old_string"], i["new_string"], 1))
+PY
+  call PostToolUse "$1" "$2"
+}
+writes() { does Write "{\"file_path\":$(json "$PWD/$1"),\"content\":$(json "$2")}"; }
+edits() { does Edit "{\"file_path\":$(json "$PWD/$1"),\"old_string\":$(json "$2"),\"new_string\":$(json "$3")}"; }
+runs() { does Bash "{\"command\":$(json "$1")}"; }
+done_now() { hook finishing '{"session_id":"s1","hook_event_name":"Stop"}'; }
+try() { out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"; }
+save() {  # the command, and again with the numbers it asks for
+  local more lines=("$@") step
+  try "$@"
+  for step in checked confirmed; do
+    more="$(printf '%s\n' "$out" | sed -n "s/.*one more line, $step: //p")"
+    [ -z "$more" ] || { lines=("${lines[@]}" "$step: $more"); try "${lines[@]}"; }
+  done
+  local said="$out"; hook prompt '{"session_id":"s1"}'; out="$said"
+}
+note() { out="$(printf '%s\n' "$@" | "$breaks" 2>&1)"; }
+confirm() { out="$(printf '{"cwd":%s,"tool_name":"Bash","tool_input":{"command":%s}}' "$(json "$PWD")" "$(json "$1")" | "$hooks/confirm-changes" 2>&1)"; }
+ok() { passed=$((passed + 1)); }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s: %s\n' "$name" "$1"; printf '%s\n' "$out" | cut -c 1-1200 | sed 's/^/        /' | head -30; }
+says() { case "$out" in *"$1"*) ok ;; *) bad "should say '$1'" ;; esac; }
+not_says() { case "$out" in *"$1"*) bad "should not say '$1'" ;; *) ok ;; esac; }
+silent() { if [ -z "$out" ]; then ok; else bad "should say nothing${1:+: $1}"; fi; }
+valid() { if printf '%s' "$out" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null; then ok; else bad "should be valid JSON"; fi; }
+stopped() { case "$out" in *'"permissionDecision":"deny"'*) ok ;; *) bad "should be stopped${1:+: $1}" ;; esac; }
+has() { if grep -qF -- "$2" "$1" 2>/dev/null; then ok; else out="$(cat "$1" 2>&1)"; bad "$1 should have '$2'"; fi; }
+hasnt() { if grep -qF -- "$2" "$1" 2>/dev/null; then out="$(cat "$1")"; bad "$1 should not have '$2'"; else ok; fi; }
+none() { if [ ! -e "$1" ]; then ok; else out="$(cat "$1")"; bad "$1 should not be there"; fi; }
+counted() { local c; c="$(cat .git/never-say-it-twice/breaks 2>/dev/null | wc -l | tr -d ' ')"; if [ "$c" = "$1" ]; then ok; else bad "should have counted $1, has $c"; fi; }
+named=("rule: No default exports" "scope: team" "why: renames" "forbids: ^export default" "in: *.tsx, *.jsx" "instead: Use a named export.")
+key="sk-$(printf abcdefghijklmnop1234)"  # not a real one
+settings=.claude/settings.json personal=.claude/settings.local.json rules=.claude/command-rules.txt
+
+# --- What kind of rule it is ---
+start "the kind is kept with the rule, given or told from what breaks it"
+save "${named[@]}"; has $rules "kind: style, mechanical"; has $rules "forbids: ^export default"; has $rules "in: *.tsx"; none $settings; says "Not stopped, only checked after Claude changes a file, and counted"
+save "rule: Keep components small" "scope: team" "why: x" "kind: judgment" "in: *.tsx"; has $rules "kind: style, judgment"
+save "rule: Never edit the checkout" "scope: team" "why: x" "protects: src/checkout"; has $rules "kind: action"; has $rules "protects: src/checkout/"
+try "rule: Be nice" "scope: team" "kind: whatever"; says "kind: is action"
+try "rule: Be nicer" "scope: team" 'forbids: \bfoo\b'; says "can't be used"
+try "rule: Be nicer" "scope: team" 'forbids: x*'; says "can't be used"
+try "rule: Be nicer" "scope: team" "protects: ../other"; says "from the top folder"
+start "nothing says the kind: Claude is told to add it"
+try "rule: Be nice" "scope: team"; says "what kind of rule this is"
+
+# --- Seeing a break ---
+start "Claude writes what a rule forbids: told which rule, why and what to do, and counted once"
+save "${named[@]}"
+writes src/New.tsx $'export default function New() {}\n'; says "breaks a saved rule"; says "No default exports. Why: renames."; says "export default function New() {}"; says "Use a named export."; says "Fix it now"; valid; counted 1
+writes src/New.tsx $'export default function New() { return 1 }\n'; counted 1
+edits src/New.tsx "export default" "export"; silent
+writes src/new.ts $'export default 1\n'; silent "another kind of file"; counted 1
+prompt; writes src/New2.tsx $'const a = 1\n  export const b = "export default"\n'; silent
+start "code that was there already is not Claude's, also when the line changes elsewhere"
+save "${named[@]}" ; save "rule: No inline styles" "scope: team" "why: x" 'forbids: style=\{' "in: *.tsx"
+edits src/Old.tsx "Old()" "Old(props)"; silent
+edits src/Old.tsx ">x<" ">y<"; silent
+writes src/Old.tsx "$(cat src/Old.tsx)"$'\n// more\n'; silent
+counted 0
+echo 'export default 3' > src/Dev.tsx; git add -A; git commit -qm dev; runs "git pull; git checkout -q -b x"; silent; counted 0
+edits src/Old.tsx "</p>;" $'</p>;\n  <b style={{ a }} />'; says "No inline styles"; not_says "No default"; counted 1
+start "files written by a command"
+save "${named[@]}"
+runs $'cat > src/Sh.tsx <<E\nexport default 1\nE'; says "breaks a saved rule"; counted 1
+runs "echo 'const b = 1' >> src/Old.tsx"; silent
+runs "sed -i.bak 's/Old/Older/' src/Old.tsx"; not_says "src/Old.tsx.bak"
+start "a file or folder that Claude must not change, and a command that is only counted"
+save "rule: Never edit the checkout" "scope: team" "why: x" "protects: src/checkout"; save "rule: Never edit .env files" "scope: team" "why: x" "protects: .env*"
+edits src/checkout/pay.ts "pay = 1" "pay = 2"; says "changing src/checkout/pay.ts"; counted 1
+writes src/lib/.env.local "SECRET=hunter2hunter2"; says "Never edit .env files"; not_says hunter2; counted 2
+runs "rm src/checkout/pay.ts"; counted 2; says "Never edit the checkout"
+hook prompt '{"session_id":"s1"}'; runs "rm -f src/checkout/new.ts"; counted 3
+writes src/lib/a.ts "x"; silent
+save "rule: Never use yarn" "scope: team" "why: x" "blocks: yarn" "enforce: no"; says "only counted when Claude runs it"; none $settings
+runs "yarn add x"; says 'running `yarn`'; counted 4
+start "a rule of one module counts only there, one with an end only until then"
+save "rule: No console" "scope: team" "folder: src/lib" "why: x" "forbids: console[.]log"
+writes src/a.ts "console.log(1)"; silent; writes src/lib/a.ts "console.log(1)"; says "No console"
+sed -i.bak 's/No console\./No console. Until: 2020-01-01./' src/lib/CLAUDE.md; prompt; writes src/lib/b.ts "console.log(1)"; silent
+start "where it applies is something a pattern can't tell: Claude judges, nothing is counted"
+save "rule: No console" "scope: team" "applies: only in production code" "why: x" "forbids: console[.]log"; writes a.ts "console.log(1)"; says "may break a rule"; counted 0
+start "a secret in the code is not kept"
+save "rule: No TODO" "scope: team" "why: x" "forbids: TODO"; writes a.ts "const apiKey = '$key' // TODO"; not_says "sk-abc"; counted 1; hasnt .git/never-say-it-twice/breaks "sk-abc"
+
+# --- Judgment ---
+start "a rule no pattern can check: Claude compares once for each message, also a rule written by hand"
+printf -- '- Use our date helper.\n' >> CLAUDE.md; save "rule: Keep components small" "scope: team" "why: x" "kind: judgment" "in: *.tsx"; save "rule: Commit messages in English" "scope: team" "why: x" "kind: judgment"
+done_now; silent; writes src/A.tsx "x"; silent; done_now; says "Keep components small"; says "Use our date helper"; says "Changed: src/A.tsx"; not_says "Commit messages"; valid; done_now; silent
+prompt; writes notes.txt "x"; done_now; not_says "Keep components small"
+note "broke: Keep components" "file: src/A.tsx" "code: 400 lines"; says "Noted, 1 so far"; note "broke: nothing like it"; says "no saved rule"
+
+# --- Again and again ---
+start "the third time it is put to the developer, with when and examples, once"
+save "${named[@]}"
+for i in 1 2; do prompt; writes "src/N$i.tsx" "export default $i"; done; done_now; silent
+prompt; writes src/N3.tsx "export default 3"; not_says AskUser; done_now; says '"decision":"block"'; says "Rule in CLAUDE.md, for the whole team: No default exports."; says "Broken 3 times: $(date +%Y)"; says 'src/N2.tsx: `export default 2`'; says 'src/N3.tsx'; not_says 'N1.tsx'; says "Enforce"; says "Reformulate"; says "Archive"; says "Keep as a reminder"; says "read the code before it is written"; valid
+done_now; silent; prompt; done_now; silent
+writes src/N4.tsx "export default 4"; done_now; says "Broken 4 times"
+note "keep: No default"; says "starts again at 0"; counted 0; prompt; writes src/N5.tsx "export default 5"; done_now; silent
+start "the last examples are shown, also of breaks in the same minute"
+save "${named[@]}"; for i in Z Y A; do writes "src/$i.tsx" "export default '$i'"; done; done_now; says "src/Y.tsx"; says "src/A.tsx"; not_says "src/Z.tsx"
+start "the number can be set"
+save "${named[@]}"; mkdir -p .claude; echo '{"env": {"NEVER_SAY_IT_TWICE_BREAKS": "2"}}' > $settings
+writes a.tsx "export default 1"; done_now; silent; writes b.tsx "export default 1"; done_now; says "Broken 2 times"
+start "a new wording or an end starts the count again"
+save "${named[@]}"; writes a.tsx "export default 1"; counted 1; save "old: No default" "old-rule: Components are named exports"; counted 0; prompt; writes b.tsx "export default 1"; says "Components are named exports"; counted 1
+save "ended: Components are" "ended-why: x"; counted 0; none $rules; prompt; writes c.tsx "export default 1"; silent
+start "a rule that takes judgment is said to be so"
+save "rule: Keep components small" "scope: team" "why: x" "kind: judgment" "in: *.tsx"; for i in 1 2 3; do note "broke: Keep components" "file: a.tsx" "code: long $i"; done; done_now; says "can't be blocked reliably"
+
+# --- Enforcing ---
+start "style by pattern: a hook stops it before it is written, and says what to do"
+save "${named[@]}"; writes a.tsx "export default 1"; save "old: No default" "enforce: yes"; says "Enforced by a hook of this plugin, which reads the code before it is written"; counted 0; has $rules "enforced: yes"; has $rules "in: *.jsx"; has $rules "instead: Use a named export."
+writes b.tsx "export default 1"; stopped; says "No default exports"; says "Use a named export."; says "What breaks it, in b.tsx"; valid; none b.tsx; counted 0
+edits src/Old.tsx "Old()" "Old(a)"; silent; writes b.tsx "export const a = 1"; silent
+save "old: No default" "enforce: no"; says "No longer enforced"; writes c.tsx "export default 1"; says "breaks a saved rule"
+start "files: a permission rule for the team, in the local settings for one person, and the hook says why"
+save "rule: Never edit the checkout" "scope: team" "why: x" "protects: src/checkout" "enforce: yes"; has $settings '"Edit(/src/checkout/**)"'; says "Enforced by permission rules in .claude/settings.json"; none $personal
+edits src/checkout/pay.ts "pay = 1" "pay = 2"; stopped; says "Never edit the checkout"; says "the permission rule Edit(/src/checkout/**)"
+hook start '{}'; says "these files are not for you to change"; says '`src/checkout/`. Rule in CLAUDE.md: Never edit the checkout'; prompt
+call PostToolUse Read "{\"file_path\":$(json "$PWD/src/checkout/pay.ts")}"; says "not change it. Rule in CLAUDE.md: Never edit the checkout"; call PostToolUse Read "{\"file_path\":$(json "$PWD/src/Old.tsx")}"; silent
+runs "echo 1 > src/checkout/pay.ts"; stopped; runs "cd src && rm checkout/pay.ts"; stopped; runs "cat src/checkout/pay.ts > /dev/null"; silent
+save "rule: Never edit .env" "scope: personal" "why: x" "protects: .env" "enforce: yes"; has $personal '"Edit(/**/.env)"'; hasnt $settings .env; has .claude/command-rules.local.txt "Never edit .env"; writes src/.env x; stopped; git status --short | grep -q local && bad "personal files should be ignored" || ok
+start "with a condition: a hook, until the branch is merged"
+git branch redesign; save "rule: Leave the checkout alone" "scope: team" "why: x" "protects: src/checkout" "until-merged: redesign" "enforce: yes"; says "Enforced by a hook of this plugin"; says 'once the branch `redesign` is merged'; none $settings; has CLAUDE.md "Until: the branch redesign is merged."
+git add -A; git commit -qm rules; prompt; edits src/checkout/pay.ts "pay = 1" "pay = 2"; stopped "a branch without commits is not merged"
+git checkout -q redesign; git commit -q --allow-empty -m work; git checkout -q main; prompt; edits src/checkout/pay.ts "pay = 1" "pay = 2"; stopped
+git merge -q --no-ff -m "Merge branch 'redesign'" redesign; prompt; edits src/checkout/pay.ts "pay = 1" "pay = 2"; silent
+try "rule: Again" "scope: team" "until-merged: redesign" "protects: x"; says "merged already"
+start "judgment: no block is promised, the rule is shown before the change"
+save "rule: Keep components small" "scope: team" "why: x" "kind: judgment" "in: *.tsx" "enforce: yes"; says "can't be blocked reliably"
+writes a.tsx x; stopped; says "nothing was changed yet"; says "Keep components small"; writes a.tsx x; silent; writes b.tsx x; silent
+prompt; call PostToolUse Read "{\"file_path\":$(json "$PWD/src/Old.tsx")}"; says "keep to these rules"; edits src/Old.tsx "Old()" "Old(a)"; silent
+start "enforcing needs something to stop"
+save "rule: Be nice" "scope: team" "why: x"; save "old: Be nice" "enforce: yes"; says "what to stop"; none $rules
+
+# --- In step with the rule ---
+start "the block moves, changes and goes away with its rule"
+save "rule: Never edit the checkout" "scope: team" "why: x" "protects: src/checkout" "enforce: yes"
+save "rule: Never edit the checkout" "scope: personal"; hasnt CLAUDE.md "Never edit"; has $personal "Edit(/src/checkout/**)"; none $settings
+save "old: Never edit" "old-rule: Never change the library" "protects: src/lib"; has $personal "Edit(/src/lib/**)"; hasnt $personal checkout; edits src/checkout/pay.ts "pay = 1" "pay = 2"; silent
+save "old: Never change" "old-until: the audit is over"; says "Enforced by a hook"; none $personal; writes src/lib/a.ts x; stopped
+save "ended: Never change" "ended-why: done"; says "No longer enforced"; none .claude/command-rules.local.txt; writes src/lib/a.ts x; silent
+start "a rule that was replaced, and one that was taken out by hand"
+save "${named[@]}" "enforce: yes"; save "rule: Default exports only" "scope: team" "why: y" "replaces: No default"; says "No longer enforced: No default exports."; writes a.tsx "export default 1"; silent
+save "rule: No edits in lib" "scope: team" "why: x" "protects: src/lib/*.ts" "enforce: yes"; grep -v "No edits" CLAUDE.md > c; cat c > CLAUDE.md; rm c; prompt; writes src/lib/a.ts x; silent
+out="$(echo '{}' | "$hooks/watch-for-commands" start)"; says "No edits in lib"; save "tidy: yes"; none $settings
+
+# --- Nothing without the developer's yes ---
+start "every change is shown first, with its file, and only what was shown is written"
+try "rule: Never edit .env" "scope: team" "why: x" "protects: .env" "enforce: yes"
+says "Not saved yet"; says "Change CLAUDE.md (the whole team, through git)"; says "+ - Never edit .env. Why: x."; says "New file .claude/settings.json"; says '+       "Edit(/**/.env)"'; says "New file .claude/command-rules.txt"
+git status --short | grep -q . && bad "nothing should be written" || ok
+number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, confirmed: //p')"
+confirm $'remember-rule <<\'RULE\'\nrule: Never edit .env\nconfirmed: '"$number"$'\nRULE'; says '"permissionDecision":"ask"'; says "Change CLAUDE.md"; says "Edit(/**/.env)"; valid
+confirm $'remember-rule <<\'RULE\'\nrule: x\nconfirmed: 12\nRULE'; stopped "a number that was never shown"
+echo '- New line.' >> CLAUDE.md; try "rule: Never edit .env" "scope: team" "why: x" "protects: .env" "enforce: yes" "confirmed: $number"; hasnt CLAUDE.md "Never edit"
+save "rule: Never edit .env" "scope: team" "why: x" "protects: .env" "enforce: yes"; has $settings .env
+try "ended: Never edit .env" "ended-why: x"; says "- - Never edit .env."; says "Remove the file .claude/settings.json"; says "Change"; has $settings .env; none "$CLAUDE_CONFIG_DIR/never-say-it-twice/archive.md"
+start "a secret in the settings or in an old rule is not shown, and not kept"
+mkdir -p .claude; echo "{\"env\":{\"API_TOKEN\":\"$key\"}}" > $settings; printf -- '- The admin password is hunter2.\n' >> CLAUDE.md
+try "rule: Never edit .env" "scope: team" "why: x" "protects: .env" "enforce: yes" "replaces: admin password"; says "compare"; number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"
+try "rule: Never edit .env" "scope: team" "why: x" "protects: .env" "enforce: yes" "replaces: admin password" "checked: $number"; says "Edit(/**/.env)"; says "looks like it holds a secret"; not_says sk-abc; not_says hunter2
+grep -rq 'sk-abc\|hunter2' .git/never-say-it-twice && bad "a secret was kept" || ok
+start "only looking needs no question, and only the command by itself"
+confirm $'remember-rule <<\'RULE\'\nrule: x\nRULE'; says '"allow"'; confirm $'rule-breaks <<\'RULE\'\nkeep: x\nRULE'; says '"allow"'
+confirm $'remember-rule <<\'RULE\'\nrule: x\nRULE\nrm -rf x'; silent; confirm $'remember-rule <<RULE\nrule: $(rm x)\nRULE'; silent; confirm $'remember-rule <<\'RULE\' && rm x\nrule: x\nRULE'; silent; confirm "ls"; silent
+
+start "outside git, and without rules, it stays out of the way"
+rm -rf .git CLAUDE.md; prompt; silent; writes a.tsx "export default 1"; silent; done_now; silent
+start "the text for session start stays under 10,000 characters, or Claude Code cuts it"
+[ "$(wc -c < "$hooks/watch-for-breaks.md")" -lt 10000 ] && ok || bad "too long"
+
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]

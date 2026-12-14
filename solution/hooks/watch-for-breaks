@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# watch-for-breaks: notices when Claude breaks a saved rule about files or code, has it fixed, and counts it. When the
+# developer chose to enforce a rule, it stops the change before it is made. Claude Code runs it (see hooks.json). It makes
+# no network or model calls, and changes no file of the project.
+#
+#   watch-for-breaks start    a session starts: notes the rules, and throws away what older sessions left
+#   watch-for-breaks prompt   the developer sent a message: notes the rules, and starts a new turn
+#   watch-for-breaks before   Claude is about to change a file or run a command: is it stopped? Would it break a rule?
+#   watch-for-breaks after    it did: tells Claude which rule that broke, and counts it
+#   watch-for-breaks finishing   Claude is done: rules only judgment can check, and rules that are broken again and again
+#
+# Only what Claude writes counts. The hooks run for Claude's own tools, and of those only the lines that a change adds are
+# looked at, so nothing that came from the developer or from a pull is counted. What a script or a formatter writes is not
+# seen: only files that a command line names, such as "> file", tee, sed -i, cp, mv and rm.
+#
+# When a permission rule refuses the Edit or Write tool, Claude Code says only that it is denied, and runs no hook. So what
+# is behind it, and what to do instead, is told before that: at the start, and when Claude reads a file, which it has to do
+# before it can change one.
+#
+# What it keeps, in .git/never-say-it-twice/, so on this computer only:
+#   checks      what breaks which rule, from the command-rules files, with where each rule holds
+#   breaks      how often each rule was broken (lib/breaks.sh). A line of code that may hold a secret is not kept
+#   coming-*    what a change that is going on will break, until it is done
+#   turn-*/     what was changed and said since the developer's last message
+mode="${1:-}"
+here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
+# shellcheck source=../lib/hook.sh
+. "$here/lib/hook.sh"
+# shellcheck source=../lib/commands.sh
+. "$here/lib/commands.sh"
+# shellcheck source=../lib/secrets.sh
+. "$here/lib/secrets.sh"
+# shellcheck source=../lib/breaks.sh
+. "$here/lib/breaks.sh"
+today="$(date +%Y-%m-%d)"
+
+# --- What breaks which rule ---------------------------------------------------------------------------------------
+# One line for each check: number, folder the rule holds in, what (protects, forbids, command, judgment, or unsorted when
+# nobody said what kind of rule it is), its value, enforced or not, files it is about, what to do instead, where else the
+# rule holds, file it is in, the rule, who it is for, its permission rule, and the whole line.
+note_checks() {
+  mkdir -p "$state" || return
+  in_force > "$tmp/enforced"
+  enforced | awk -F "$S" '!seen[$3]++ { print $3 }' > "$tmp/known-rules"
+  rule_files > "$tmp/files"
+  rule_items paragraphs < "$tmp/files" | while IFS="$S" read -r f _ _ _ bullet text; do
+    folder="$(folder_of "$f")"
+    case "$f" in "$everywhere") folder=. ;; "$root"/*) folder="${folder#"$root"}" folder="${folder#/}" ;; esac
+    printf '%s\n' "${folder:-.}$S$(shown "$f")$S$(kind_of "$f")$S${bullet:+item}$S$text"
+  done > "$tmp/texts"
+  awk -F "$S" -v S="$S" -v today="$today" "$holding_rule"'
+    function part(t, name,    at) {  # what follows "Until: " and the like
+      if (!(at = index(t, " " name ": "))) return ""
+      t = substr(t, at + length(name) + 3); sub(/ (Until|Ticket|Why): .*/, "", t); sub(/ \([^()]*, [0-9-]+\)$/, "", t)
+      return t
+    }
+    function add(what, value, b,    by) {
+      by = what == "protects" ? permission[b] : ""
+      print ++id S $1 S what S value S on[b] S files[b] S instead[b] S applies S $2 S rule S $3 S by S $5
+    }
+    FILENAME == ARGV[1] { recorded[++k] = $0; next }
+    FILENAME == ARGV[2] {
+      if (!($2 in name)) { name[$2] = $3; block[++n] = $2; on[$2] = "" }
+      if ($4 == "enforced") on[$2] = $5; else if ($4 == "kind") kind[$2] = $5
+      else if ($4 == "in") files[$2] = files[$2] (files[$2] != "" ? "\036" : "") $5
+      else if ($4 == "instead") instead[$2] = $5
+      else if ($4 == "permission") { if ($5 ~ /^deny Edit\(/) permission[$2] = permission[$2] (permission[$2] != "" ? ", " : "") substr($5, 6) }
+      else if ($4 ~ /^(blocks|asks|protects|forbids)$/) { m[$2]++; what[$2, m[$2]] = $4; value[$2, m[$2]] = $5 }
+      next
+    }
+    {
+      end = part($5, "Until"); if (end ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ && substr(end, 1, 10) < today) next
+      applies = part($5, "Applies"); known = 0
+      for (i = 1; i <= k; i++) if (holds_rule($5, recorded[i])) known = 1
+      for (i = 1; i <= n; i++) {
+        b = block[i]; rule = name[b]; if (!holds_rule($5, rule)) continue
+        for (j = 1; j <= m[b]; j++)
+          if (what[b, j] ~ /^(protects|forbids)$/) add(what[b, j], value[b, j], b)
+          else if (on[b] == "no") add("command", value[b, j], b)
+        if (!m[b] && kind[b] ~ /judgment/ && (files[b] != "" || on[b] == "yes")) add("judgment", "", b)
+      }
+      if (!known && $4 != "") {
+        rule = $5; sub(/ (Applies|Until|Ticket|Why): .*/, "", rule); sub(/ \([^()]*, [0-9-]+\)$/, "", rule); add("unsorted", "", "")
+      }
+    }' "$tmp/known-rules" "$tmp/enforced" "$tmp/texts" > "$tmp/checks"
+  cat "$tmp/checks" > "$state/checks"
+}
+read_check() {  # read_check < LINE
+  IFS="$S" read -r id folder what value on files instead applies where rule whom by text
+}
+from_top() {  # from_top PATH: from the project's top folder; nothing when it is outside
+  local at="${1%/*}" rest="${1##*/}"
+  while [ ! -d "${at:-/}" ]; do rest="${at##*/}/$rest" at="${at%/*}"; done
+  at="$(cd "${at:-/}" && pwd -P)"
+  case "$at/" in "$root"/*) at="$at/$rest"; printf '%s\n' "${at#"$root"/}" ;; esac
+}
+what_tool() {  # sets tool, call, event, turn, and the files it changes in $tmp/paths
+  read_input
+  tool="$(field tool_name)" event="$(field hook_event_name)"
+  call="$(field tool_use_id | tr -cd 'A-Za-z0-9_-')"; call="${call:-none}"
+  turn="$(turn_folder)"
+  case "$tool" in
+    Edit | Write | Read) from_top "$(field "tool_input"$'\036'"file_path")" ;;
+    NotebookEdit) from_top "$(field "tool_input"$'\036'"notebook_path")" ;;
+    Bash) : > "$tmp/none"; what_runs "$tmp/none" "$tmp/none" "$tmp/line" "$from" | sed -n "s/^writes$S//p" ;;
+  esac > "$tmp/paths"
+}
+turn_folder() { printf '%s/turn-%s' "$state" "$(printf '%s' "${session:-none}" | tr -cd 'A-Za-z0-9_-')"; }
+decoded() {  # decoded FIELD: its text with \001 after it, so that its last newline is not lost
+  NAME="tool_input"$'\036'"$1" LC_ALL=C awk -F "$S" "$unescape"' $2 == ENVIRON["NAME"] { printf "%s\001", unescape($7); exit }' "$tmp/fields"
+}
+
+# --- Before a change ----------------------------------------------------------------------------------------------
+before() {
+  local path last=''
+  [ -s "$state/checks" ] || return
+  what_tool
+  [ -s "$tmp/paths" ] || return
+  LC_ALL=C awk -f "$lib/paths.awk" "$state/checks" "$tmp/paths" > "$tmp/about"
+  [ -s "$tmp/about" ] || return
+  mkdir -p "$state"
+
+  # The code that this would add, next to the patterns of the rules about this file.
+  if grep -q "^[^$S]*$S[^$S]*$S[^$S]*${S}forbids$S" "$tmp/about"; then
+    awk -F "$S" -v S="$S" '$4 == "forbids" { print $2 S $5 }' "$tmp/about" | sort -u > "$tmp/patterns"
+    path="$(head -1 "$tmp/paths")"
+    case "$tool" in
+      Edit) decoded old_string > "$tmp/old"; decoded new_string > "$tmp/new"; new_code edit "$path" ;;
+      Write) decoded content > "$tmp/new"; new_code write "$path" ;;
+      NotebookEdit) decoded new_source > "$tmp/new"; new_code write '' ;;
+      Bash)  # what a command writes is only there once it ran: note what was there before, as numbers
+        mkdir -p "$state/coming-$call"; i=0
+        cut -d "$S" -f 1 "$tmp/about" | sort -u | while IFS= read -r path; do
+          i=$((i + 1)); printf '%s\n' "$path" > "$state/coming-$call/$i"
+          [ ! -f "$path" ] || [ "$(wc -c < "$path")" -gt 500000 ] || LC_ALL=C awk -v job=marks -v was="$path" -f "$lib/broken-code.awk" >> "$state/coming-$call/$i"
+        done ;;
+    esac > "$tmp/code"
+  fi
+  touch "$tmp/code"
+
+  : > "$tmp/stop"; : > "$tmp/ask"; : > "$tmp/coming"; : > "$tmp/remind"
+  while IFS= read -r line; do
+    path="${line%%"$S"*}"; read_check <<< "${line#*"$S"}"
+    case "$what" in
+      protects) code='' ;;
+      forbids) code="$(id="$id" awk -F "$S" '$1 == ENVIRON["id"] { print substr($0, length($1) + 2) }' "$tmp/code")"; [ -n "$code" ] || continue ;;
+      judgment) if [ "$on" = yes ]; then printf '%s\n' "$rule$S$where$S$text$S$instead" >> "$tmp/remind"; fi; continue ;;
+      *) continue ;;
+    esac
+    # "Applies: only in production code" is something a hook can't tell, unless the rule also says which files.
+    unsure=''; [ -z "$applies" ] || [ -n "$files" ] || unsure=yes
+    if [ "$on" != yes ]; then
+      printf '%s\n' "$path$S${unsure:-no}$S$(printf '%s' "$code" | head -1)$S${line#*"$S"}" >> "$tmp/coming"; continue
+    fi
+    if [ -n "$unsure" ]; then
+      [ -s "$tmp/ask" ] || echo "never-say-it-twice: a rule in $where may forbid this change of $path: \"$text\" Make it anyway?" > "$tmp/ask"
+      continue
+    fi
+    [ "$rule$path" != "$last" ] || { [ -z "$code" ] || quoted_code "$code" >> "$tmp/stop"; continue; }
+    last="$rule$path"
+    {
+      [ ! -s "$tmp/stop" ] || echo
+      echo "The rule, in $where: $text"
+      if [ -n "$by" ]; then echo "Enforced by: the permission rule $by in $(shown "$(settings_of "$whom")")"; else echo "Enforced by: a hook of the never-say-it-twice plugin"; fi
+      [ -z "$instead" ] || echo "Do this instead: $instead"
+      if [ -n "$code" ]; then echo "What breaks it, in $path:"; quoted_code "$code"; else echo "What breaks it: changing $path"; fi
+    } >> "$tmp/stop"
+  done < "$tmp/about"
+
+  if [ -s "$tmp/stop" ]; then
+    rm -rf "$state/coming-$call"
+    { printf 'never-say-it-twice: this was stopped before anything was changed, because it would break a rule of this project.\n\n'; cat "$tmp/stop"; echo; cat "$here/lib/when-a-change-is-stopped.md"; } | decide deny
+    return
+  fi
+  # A rule that only judgment can tell: shown before the change, once for each message of the developer. What a hook says
+  # here reaches Claude after the change, so the change waits.
+  not_reminded
+  if [ -s "$tmp/new-reminders" ]; then
+    rm -rf "$state/coming-$call"
+    {
+      printf 'never-say-it-twice: nothing was changed yet. These rules were broken before, so look at them first:\n\n'
+      reminders
+      printf '\nCompare what you were about to write with them, and make the change again, corrected where it breaks one. It is not held back again for these rules. This is for you: the developer needs no word about it.\n'
+    } | decide deny
+    return
+  fi
+  if [ -s "$tmp/coming" ]; then mkdir -p "$state/coming-$call" && cat "$tmp/coming" > "$state/coming-$call/breaks"; fi
+  [ ! -s "$tmp/ask" ] || decide ask < "$tmp/ask"
+}
+new_code() {  # new_code edit|write PATH
+  LC_ALL=C awk -v "job=$1" -v "was=${2:-$tmp/none}" -v "old=$tmp/old" -v "new=$tmp/new" -v "patterns=$tmp/patterns" -f "$lib/broken-code.awk"
+}
+quoted_code() {  # the lines of code, as a list, without secrets
+  printf '%s\n' "$1" | while IFS= read -r l; do if has_secret "$l"; then echo '- [a line that looks like it holds a secret]'; else printf -- '- %s\n' "${l:0:200}"; fi; done
+}
+not_reminded() {  # the rules in $tmp/remind that Claude was not shown since the last message, in $tmp/new-reminders
+  mkdir -p "$turn"
+  touch "$turn/reminded-$agent"
+  awk -F "$S" 'FILENAME == ARGV[1] { done[$0] = 1; next } !($1 in done) && !seen[$1]++' "$turn/reminded-$agent" "$tmp/remind" > "$tmp/new-reminders"
+  cut -d "$S" -f 1 "$tmp/new-reminders" >> "$turn/reminded-$agent"
+}
+reminders() { awk -F "$S" '{ print "- Rule in " $2 ": " $3 ($4 != "" ? " Do this: " $4 : "") }' "$tmp/new-reminders"; }
+
+# --- After a change -----------------------------------------------------------------------------------------------
+after() {
+  local n=0
+  read_input
+  what_tool
+  if [ "$tool" = Read ]; then  # Claude reads a file before it changes it: the moment to show what it has to keep to
+    [ -s "$state/checks" ] && [ -s "$tmp/paths" ] || return
+    LC_ALL=C awk -f "$lib/paths.awk" "$state/checks" "$tmp/paths" | awk -F "$S" '$6 == "yes"' > "$tmp/about"
+    awk -F "$S" -v S="$S" '$4 == "judgment" { print $11 S $10 S $14 S $8 }' "$tmp/about" > "$tmp/remind"
+    not_reminded
+    {
+      [ ! -s "$tmp/new-reminders" ] || { printf 'never-say-it-twice: if you change this file, keep to these rules. They were broken before.\n\n'; reminders; }
+      awk -F "$S" '$4 == "protects" && $9 == "" && !seen[$11]++ { print "never-say-it-twice: you can read this file, but not change it. Rule in " $10 ": " $14 ($8 != "" ? " Do this instead: " $8 : "") }' "$tmp/about"
+    } > "$tmp/told"
+    [ ! -s "$tmp/told" ] || answer "$event" < "$tmp/told"
+    return
+  fi
+  # The rules themselves may have changed.
+  if grep -qE '(^|/)((CLAUDE(\.local)?|AGENTS)\.md|command-rules[^/]*)$' "$tmp/paths" || grep -qE 'remember-rule|git ' "$tmp/line"; then note_checks; fi
+  [ -s "$state/checks" ] || return
+  mkdir -p "$turn"; cat "$tmp/paths" >> "$turn/edited"
+
+  touch "$tmp/breaks"; [ ! -f "$state/coming-$call/breaks" ] || cat "$state/coming-$call/breaks" > "$tmp/breaks"
+  if [ "$tool" = Bash ]; then
+    for f in "$state/coming-$call"/[0-9]*; do
+      [ -f "$f" ] || continue
+      path="$(head -1 "$f")"; sed 1d "$f" > "$tmp/marks"
+      [ -f "$path" ] && [ "$(wc -c < "$path")" -le 500000 ] || continue
+      printf '%s\n' "$path" > "$tmp/one"
+      LC_ALL=C awk -f "$lib/paths.awk" "$state/checks" "$tmp/one" | awk -F "$S" '$4 == "forbids"' > "$tmp/about"
+      awk -F "$S" -v S="$S" '{ print $2 S $5 }' "$tmp/about" > "$tmp/patterns"
+      LC_ALL=C awk -v job=shell -v was="$tmp/marks" -v new="$path" -v patterns="$tmp/patterns" -f "$lib/broken-code.awk" | awk -F "$S" '!seen[$1]++' > "$tmp/code"
+      awk -F "$S" -v S="$S" 'FILENAME == ARGV[1] { code[$1] = substr($0, length($1) + 2); next } ($2 in code) { print $1 S ($9 != "" && $7 == "" ? "yes" : "no") S code[$2] S substr($0, length($1) + 2) }' "$tmp/code" "$tmp/about" >> "$tmp/breaks"
+    done
+    # A command that a rule forbids, but that is not stopped.
+    awk -F "$S" -v S="$S" '$3 == "command" { print $1 S $2 S $4 }' "$state/checks" > "$tmp/watched"
+    if [ -s "$tmp/watched" ]; then
+      command_files | project_commands > "$tmp/known"
+      what_runs "$tmp/known" "$tmp/watched" "$tmp/line" "$from" | awk -F "$S" '$1 == "hit" && !seen[$2]++ { print $2 }' | while IFS= read -r n; do
+        awk -F "$S" -v S="$S" -v n="$n" '$1 == n { print "a command" S ($8 != "" ? "yes" : "no") S $4 S $0 }' "$state/checks"
+      done >> "$tmp/breaks"
+    fi
+  fi
+  rm -rf "$state/coming-$call"
+  [ -s "$tmp/breaks" ] || return
+
+  touch "$turn/noted"
+  awk -F "$S" '!seen[$1, $13]++' "$tmp/breaks" | while IFS= read -r line; do  # each rule once for each file
+    path="${line%%"$S"*}" line="${line#*"$S"}"; unsure="${line%%"$S"*}" line="${line#*"$S"}"; code="${line%%"$S"*}"; read_check <<< "${line#*"$S"}"
+    case "$what" in
+      protects) said="changing $path"; kept="changed this file" ;;
+      command) said="running \`$value\`"; kept="ran $value" ;;
+      *) said="in $path: $(quoted_code "$code" | sed 's/^- //')" kept="$code" ;;
+    esac
+    echo
+    if [ "$unsure" = yes ]; then
+      echo "This may break a rule, in $where: $text"
+      echo "What may break it: $said"
+      echo "Only you can tell whether it applies here: $applies If it does, fix it as below, and note it with rule-breaks."
+      continue
+    fi
+    echo "The rule, in $where: $text"
+    echo "What breaks it: $said"
+    [ -z "$instead" ] || echo "Do this instead: $instead"
+    if ! grep -qxF -- "$rule$S$path" "$turn/noted"; then
+      printf '%s\n' "$rule$S$path" >> "$turn/noted"
+      note_break "$whom" "$rule" "$path" "$kept"
+    fi
+  done > "$tmp/told"
+  { echo "never-say-it-twice: what you just did breaks a saved rule."; cat "$tmp/told"; echo; cat "$here/lib/when-a-rule-is-broken.md"; } | answer "$event"
+}
+
+# --- At the end of a reply ----------------------------------------------------------------------------------------
+finishing() {
+  session="$(printf '%s\n' "$input" > "$tmp/input"; LC_ALL=C awk -f "$here/lib/json.awk" "$tmp/input" > "$tmp/fields"; field session_id)"
+  turn="$(turn_folder)"
+  [ -s "$state/checks" ] || return
+  # Rules that no pattern can check: Claude compares its own changes with them, once for each message.
+  if [ -s "$turn/edited" ] && [ ! -e "$turn/compared" ]; then
+    sort -u "$turn/edited" | while IFS= read -r f; do [ ! -f "$f" ] || printf '%s\n' "$f"; done > "$tmp/paths"
+    LC_ALL=C awk -f "$lib/paths.awk" "$state/checks" "$tmp/paths" | awk -F "$S" '
+      $4 != "judgment" && $4 != "unsorted" { next }
+      { if (!($11 in about)) { order[++n] = $11; line[$11] = "- Rule in " $10 ": " substr($14, 1, 400) } if (++files[$11] <= 5) about[$11] = about[$11] (files[$11] > 1 ? ", " : "") $1; sorted[$11] = $4 == "judgment" }
+      END {
+        for (pass = 1; pass >= 0; pass--) for (i = 1; i <= n; i++) if (sorted[order[i]] == pass) {
+          if (++shown > 20) { left++; continue }
+          print line[order[i]]; print "  Changed: " about[order[i]] (files[order[i]] > 5 ? " and " files[order[i]] - 5 " more" : "")
+        }
+        if (left) print "- and " left " more rules in the instruction files"
+      }' > "$tmp/compare"
+    if [ -s "$tmp/compare" ]; then
+      : > "$turn/compared"
+      { printf 'never-say-it-twice: you changed files that these rules may be about. No pattern can check them, so compare your changes with them now.\n\n'; cat "$tmp/compare"; echo; cat "$here/lib/when-comparing-changes.md"; } > "$tmp/reason"
+      printf '{"decision":"block","reason":%s}\n' "$(as_json < "$tmp/reason")"
+      return
+    fi
+  fi
+  broken_again > "$tmp/again"
+  [ -s "$tmp/again" ] || return
+  {
+    printf 'never-say-it-twice: a saved rule keeps being broken by what you write. Put it to the developer now.\n\n'
+    cat "$tmp/again"
+    cat "$here/lib/when-a-rule-keeps-breaking.md"
+  } > "$tmp/reason"
+  printf '{"decision":"block","reason":%s}\n' "$(as_json < "$tmp/reason")"
+}
+for_whom() { case "$1" in team) echo 'the whole team' ;; personal) echo 'only the developer, in this project' ;; *) echo 'only the developer, in all their projects' ;; esac; }
+broken_again() {  # the rules that reached the threshold since they were last put to the developer, two at most
+  local most count shown=0
+  [ -n "$(breaks_files | while IFS= read -r f; do [ ! -s "$f" ] || echo yes; done)" ] || return
+  most="$(threshold)"
+  awk -F "$S" '!seen[$10]++' "$state/checks" > "$tmp/rules"
+  while IFS= read -r line; do
+    read_check <<< "$line"
+    breaks_of "$rule" > "$tmp/times"
+    count="$(wc -l < "$tmp/times" | tr -d ' ')"
+    last="$(raised_at "$rule")"
+    [ "$count" -ge "$most" ] && [ "$count" -gt "${last:-0}" ] || continue
+    shown=$((shown + 1)); [ "$shown" -le 2 ] || break
+    note_raised "$rule" "$count"
+    echo "Rule in $where, for $(for_whom "$whom"): $text"
+    echo "Broken $count times: $(awk -F "$S" '{ t[NR] = $1 } END { from = NR > 6 ? NR - 5 : 1; if (from > 1) printf "first on %s, lately ", t[1]; for (i = from; i <= NR; i++) printf "%s%s", (i > from ? ", " : ""), t[i] }' "$tmp/times")"
+    echo "Examples:"
+    ROOT="$root" awk -F "$S" '$2 == ENVIRON["ROOT"] { l = "- " $4 ": `" $5 "`"; if (!seen[$5]++ || !n) e[++n] = l } END { for (i = (n > 2 ? n - 1 : 1); i <= n; i++) print e[i]; if (!n) print "- none from this project" }' "$tmp/times"
+    awk -F "$S" -v RS='\n' -v r="$id" -v settings="$(shown "$(settings_of "$whom")")" '
+      NR == FNR { if ($1 == r) rule = $10; next }
+      $10 == rule { has[$3] = 1; if ($5 == "yes") on = 1; if ($3 == "forbids") patterns = patterns (patterns ? ", " : "") "`" $4 "`" }
+      END {
+        if (has["judgment"]) print on ? "Enforcing: it only takes judgment to tell, and Claude is reminded before each change already. That is all the plugin can do, so leave out Enforce." : "Enforcing: it takes judgment to tell whether it is broken, so it can\047t be blocked reliably. A stronger reminder is possible: the rule is shown just before Claude changes the files it is about."
+        else if (has["unsorted"]) print "Enforcing: not said yet what kind of rule it is, see below."
+        else if (on) print "Enforcing: it is enforced already, so this came in another way, such as through a script."
+        else if (has["forbids"]) print "Enforcing: a hook of this plugin can read the code before it is written, and stop " patterns "."
+        else print "Enforcing: a permission rule in " settings " can stop it, or a hook of this plugin if the rule has an end or a condition."
+      }' "$state/checks" "$state/checks"
+    echo
+  done < "$tmp/rules"
+}
+
+refused_files() {  # the files that a permission rule keeps Claude from changing
+  awk -F "$S" '$3 == "protects" && $12 != "" { if (!($10 in value)) { order[++n] = $10; line[$10] = "Rule in " $9 ": " $13 ($7 != "" ? " Do this instead: " $7 : "") } value[$10] = value[$10] (value[$10] != "" ? ", " : "") "`" $4 "`" }
+    END { for (i = 1; i <= n && i <= 20; i++) print "- " value[order[i]] ". " line[order[i]] }' "$state/checks" > "$tmp/refused"
+  [ -s "$tmp/refused" ] || return
+  echo 'never-say-it-twice: these files are not for you to change. Claude Code refuses it and says only "denied by your permission settings". This is why:'
+  cat "$tmp/refused"
+  echo "Keep to the rule and go on with the rest of the task, without a way around it. If the task can't be done without changing one of them, show the developer the rule and what you need to change, and ask whether to update the rule, archive it or keep it."
+}
+
+case "$mode" in
+  start)
+    note_checks
+    refused_files
+    find "$state" -maxdepth 1 \( -name 'coming-*' -o -name 'turn-*' -o -name 'proposed-*' \) -mtime +1 -exec rm -rf {} + ;;
+  prompt)
+    note_checks
+    read_input
+    turn="$(turn_folder)"; rm -rf "$turn" ;;
+  before)    before ;;
+  after)     after ;;
+  finishing) finishing ;;
+esac

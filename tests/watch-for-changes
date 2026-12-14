@@ -134,7 +134,8 @@ hook start; hook prompt; rm footer.txt; bash_ran "rm footer.txt"; silent
 
 start "a rule saved in this session counts at once"
 hook start; hook prompt; printf 'rule: Keep footer.txt short.\nscope: team\nwhy: x\n' > ../rule; number="$("$cmd" < ../rule | sed -n 's/.*one more line, checked: //p')"
-{ cat ../rule; echo "checked: $number"; } | "$cmd" > /dev/null; bash_ran "remember-rule <<RULE"; rm footer.txt; bash_ran "rm footer.txt"; says "Keep footer.txt short."
+echo "checked: $number" >> ../rule; number="$("$cmd" < ../rule | sed -n 's/.*one more line, confirmed: //p')"
+{ cat ../rule; echo "confirmed: $number"; } | "$cmd" > /dev/null; bash_ran "remember-rule <<RULE"; rm footer.txt; bash_ran "rm footer.txt"; says "Keep footer.txt short."
 
 start "outside git it still works during a session"
 rm -rf .git; hook start; silent; hook prompt; mv ProductList.json P.json; bash_ran mv; says "Gone: ProductList.json"; [ ! -e .git ] && ok || bad "no .git expected"

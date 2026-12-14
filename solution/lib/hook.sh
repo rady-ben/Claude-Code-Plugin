@@ -13,8 +13,8 @@ root="$(cd "$root" && pwd -P)" || exit 0
 cd "$root" || exit 0
 # shellcheck source=saved-rules.sh
 . "$here/lib/saved-rules.sh"
-if git_dir="$(git rev-parse --absolute-git-dir)"; then state="$git_dir/never-say-it-twice"
-else git_dir='' state="$config/never-say-it-twice/projects/$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"; fi
+git_dir="$(git rev-parse --absolute-git-dir)" || git_dir=''
+state="$(state_of_project)"
 
 tmp="$(mktemp -d)" || exit 0
 trap 'rm -rf "$tmp"; exit 0' EXIT
@@ -47,4 +47,33 @@ as_json() {  # text as a JSON string, with its quotes
 }
 answer() {  # answer EVENT < TEXT: tells Claude this text
   printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":%s}}\n' "$1" "$(as_json)"
+}
+
+# --- What Claude Code sent ----------------------------------------------------------------------------------------
+unescape='
+  function unescape(t,    part, n, i, out, c, u) {  # a JSON string as the text it stands for
+    n = split(t, part, "\\"); out = part[1]
+    for (i = 2; i <= n; i++) {
+      if (part[i] == "") { out = out "\\" part[++i]; continue }
+      c = substr(part[i], 1, 1); u = 2
+      if (c == "n") c = "\n"
+      else if (c == "t") c = "\t"
+      else if (c == "u") {
+        c = tolower(substr(part[i], 2, 4)); u = 6
+        c = c == "0026" ? "&" : c == "003c" ? "<" : c == "003e" ? ">" : c == "0027" ? "\047" : c == "000a" ? "\n" : "?"
+      } else if (c ~ /[rbf]/) c = ""
+      out = out c substr(part[i], u)
+    }
+    return out
+  }'
+read_input() {  # sets from, session and a few more; the command line goes in $tmp/line
+  printf '%s\n' "$input" > "$tmp/input"
+  LC_ALL=C awk -f "$here/lib/json.awk" "$tmp/input" | LC_ALL=C awk -F "$S" '$2 !~ /^tool_response\036.*\036/' > "$tmp/fields"
+  field "tool_input"$'\036'"command" | head -c 20000 > "$tmp/line"
+  from="$(cd "$(field cwd)" && pwd -P)" || from="$root"  # without links, like $root
+  session="$(field session_id)" agent="$(field agent_id)"
+}
+field() { NAME="$1" LC_ALL=C awk -F "$S" "$unescape"' $2 == ENVIRON["NAME"] { print unescape($7); exit }' "$tmp/fields"; }
+decide() {  # decide deny|ask|allow < REASON
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":%s}}\n' "$1" "$(as_json)"
 }

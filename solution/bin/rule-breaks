@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# rule-breaks: notes that Claude broke a saved rule, or that the developer wants to leave a rule as it is. Claude runs it.
+# It changes no rule, no setting and no file of the project, only the count (lib/breaks.sh). No network or model calls.
+#
+#   rule-breaks <<'RULE'
+#   broke: Keep components small           words from the saved rule
+#   file: src/Cart.tsx                     the file that Claude changed
+#   code: 340 lines in one component       the code that broke it, or what is wrong with it, on one line
+#   RULE
+#
+#   rule-breaks <<'RULE'
+#   keep: Keep components small            the rule stays a reminder: the count starts again at 0
+#   RULE
+#
+# Several can go in one command: each broke: or keep: starts a new one. What the plugin saw by itself is noted already.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/saved-rules.sh
+. "$here/lib/saved-rules.sh"
+# shellcheck source=../lib/secrets.sh
+. "$here/lib/secrets.sh"
+# shellcheck source=../lib/breaks.sh
+. "$here/lib/breaks.sh"
+fail() { echo "Nothing noted: $1" >&2; exit 1; }
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+root="$(cd "$root" && pwd -P)"
+cd "$root"
+[ "$root" != "$(cd "$HOME" && pwd -P)" ] || fail "this is the home folder, not a project."
+
+items="$(mktemp)"
+trap 'rm -f "$items"' EXIT
+rule_files | rule_items paragraphs | while IFS="$S" read -r f _ _ _ _ text; do
+  bare="$(printf '%s' "$text" | sed -E 's/ (Applies|Until|Ticket|Why): .*//; s/ \([^()]*, [0-9-]+\)$//')"
+  printf '%s\n' "$(kind_of "$f")$S$bare$S$text"
+done | awk -F "$S" '!seen[$2]++' > "$items"
+
+find_rule() {  # find_rule WORDS: sets whom and rule
+  local found
+  found="$(FIND="$1" awk -F "$S" 'index($3, ENVIRON["FIND"])' "$items")"
+  [ -n "$found" ] || fail "no saved rule has the words '$1'."
+  [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ] || found="$(FIND="$1" awk -F "$S" '$2 == ENVIRON["FIND"] || $2 == ENVIRON["FIND"] "."' "$items")"
+  [ -n "$found" ] || fail "'$1' matches more than one saved rule. Use more words from the right one."
+  IFS="$S" read -r whom rule _ <<< "$found"
+}
+doing='' file='' code='' done=''
+finish() {
+  [ -n "$doing" ] || return 0
+  find_rule "$words"
+  if [ "$doing" = keep ]; then forget_breaks "$rule"; echo "The rule stays as it is, and its count starts again at 0: $rule"
+  else
+    note_break "$whom" "$rule" "${file:-?}" "${code:-no example given}"
+    echo "Noted, $(breaks_of "$rule" | wc -l | tr -d ' ') so far: $rule"
+  fi
+  file='' code='' doing='' done=yes
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  value="$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  case "$line" in
+    broke:* | keep:*) finish; doing="${line%%:*}" words="$value"; [ -n "$value" ] || fail "$doing: needs words from the saved rule." ;;
+    file:*) file="$value" ;;
+    code:*) code="$value" ;;
+    '') ;;
+    *) fail "each line must start with broke:, file:, code: or keep:, and each value must fit on one line." ;;
+  esac
+done
+finish
+[ -n "$done" ] || fail "the broke: or keep: line is missing."

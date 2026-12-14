@@ -13,7 +13,7 @@ When the developer tells you how something is run ("we run the tests with vitest
 
 ## Have the rule enforced
 
-Every rule about running commands gets a line in `remember-rule` that says what it stops, whenever that can be told from the command alone. Don't ask about this; say it in the line that says what was saved.
+A rule about files or code is for "rules that get broken". Every rule about running commands gets a line in `remember-rule` that says what it stops, whenever that can be told from the command alone. Don't ask about this; say it in the line that says what was saved.
 
 ```bash
 remember-rule <<'RULE'

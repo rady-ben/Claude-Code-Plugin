@@ -15,7 +15,13 @@ start() {  # start "what this case shows": a fresh project
   git init -q . && git config user.name Sam
   archive="$CLAUDE_CONFIG_DIR/never-say-it-twice/archive.md"
 }
-run() { out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"; }  # run "rule: ..." "scope: ...": one try
+try() { out="$(printf '%s\n' "$@" | "$cmd" 2>&1)"; }  # try "rule: ..." "scope: ...": one time
+run() {  # the same, and the developer says yes to the changes it shows, if it gets that far
+  local yes
+  try "$@"
+  yes="$(printf '%s\n' "$out" | sed -n 's/.*one more line, confirmed: //p')"
+  [ -z "$yes" ] || try "$@" "confirmed: $yes"
+}
 save() {  # the same, then again with the number it asks for
   run "$@"
   number="$(printf '%s\n' "$out" | sed -n 's/.*one more line, checked: //p')"

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# confirm-changes: nothing is written in rules, settings or hooks before the developer has seen it. Claude Code runs it
+# before each command (see hooks.json). When that is remember-rule with the number it gave for a set of changes, Claude Code
+# asks the developer, and shows exactly what will be added, changed and removed, and in which file. remember-rule checks
+# that the number still fits, so nothing else is written. Without a number it only looks, so then nobody is asked.
+here="$(cd "$(dirname "$0")/.." && pwd)" || exit 0
+# shellcheck source=../lib/hook.sh
+. "$here/lib/hook.sh"
+case "$input" in *remember-rule* | *rule-breaks*) ;; *) exit 0 ;; esac
+read_input
+
+number="$(grep -oE 'confirmed:[[:space:]]*[0-9]+' "$tmp/line" | head -1 | tr -cd '0-9')"
+if [ -n "$number" ] && grep -q 'remember-rule' "$tmp/line"; then
+  if [ -s "$state/proposed-$number" ]; then
+    { printf 'never-say-it-twice wants to make these changes:\n\n'; cat "$state/proposed-$number"; } | decide ask
+  else
+    echo "never-say-it-twice: there are no changes with the number $number, so the developer can't be shown what they would confirm. Run the command without confirmed: first, and use the number it gives then." | decide deny
+  fi
+  exit 0
+fi
+# Only the command itself with its lines, and nothing else in front, behind or in between: it writes no rule and no setting.
+[ "$(wc -c < "$tmp/line")" -lt 20000 ] || exit 0
+awk 'NR == 1 { ok = /^(remember-rule|rule-breaks) <<\047RULE\047$/; next } ended && NF { ok = 0 } $0 == "RULE" { ended = 1 } END { exit !(ok && ended) }' "$tmp/line" &&
+  echo 'This only looks, or counts' | decide allow

@@ -1,13 +1,15 @@
 {
-  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file, of the project or of one module, with when they end, once they don't contradict a saved one. Compares the project and its commands with the saved rules when a session starts, when Claude moves or deletes something and before it runs a command, and has Claude ask what to do with a rule that no longer fits. Stops commands that a rule forbids, and has Claude find the cause when a command fails.",
+  "description": "Has Claude watch the conversation for rules worth keeping and save them in the right CLAUDE.md file, of the project or of one module, with when they end, once they don't contradict a saved one. Compares the project and its commands with the saved rules when a session starts, when Claude moves or deletes something and before it runs a command, and has Claude ask what to do with a rule that no longer fits. Stops commands that a rule forbids, and has Claude find the cause when a command fails. Has Claude fix code that breaks a rule, counts it, asks what to do with a rule that keeps being broken, and stops what breaks an enforced one. Shows every change to rules and settings before it is made.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-rules.md\"" },
           { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands.md\"" },
+          { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks.md\"" },
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" start", "timeout": 60 },
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" start", "timeout": 60 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" start", "timeout": 60 },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks\" start", "timeout": 60 }
         ]
       }
     ],
@@ -16,7 +18,8 @@
         "hooks": [
           { "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/reminder.md\"" },
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" prompt", "timeout": 20 },
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" prompt", "timeout": 20 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" prompt", "timeout": 20 },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks\" prompt", "timeout": 20 }
         ]
       }
     ],
@@ -24,7 +27,14 @@
       {
         "matcher": "Bash",
         "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/confirm-changes\"", "timeout": 20 },
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" before", "timeout": 20 }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks\" before", "timeout": 20 }
         ]
       }
     ],
@@ -40,6 +50,12 @@
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" after", "timeout": 20 }
         ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit|Read",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks\" after", "timeout": 20 }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -54,7 +70,8 @@
       {
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-changes\" seen", "timeout": 20 },
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" finishing", "timeout": 20 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-commands\" finishing", "timeout": 20 },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/watch-for-breaks\" finishing", "timeout": 20 }
         ]
       }
     ]

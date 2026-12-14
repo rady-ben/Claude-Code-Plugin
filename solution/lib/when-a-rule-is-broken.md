@@ -1,0 +1,3 @@
+Fix it now, before you go on: change what you just wrote so that it keeps to the rule, and leave the code that was there before as it is. If you changed a file that you shouldn't have, take back your own change only, and not with `git checkout`, which also takes away what the developer had changed. If you ran a command that the rule forbids, don't run it again, and undo what it did if you can do that safely.
+
+Don't ask the developer about it. The plugin counted it already, so don't note it with `rule-breaks` too. If the task can't be done without breaking the rule, or what you wrote doesn't break it after all, say so in one line when you are done.
