@@ -7,7 +7,10 @@
 #   folder: .                              (optional: . for the whole project, or the folder of the one module the rule
 #                                          is about, such as src/database; without it, Claude is told to ask)
 #   scope: team                            (optional: without it, Claude is told to ask)
-#   applies: until 2027-03-01              (optional: when or where the rule holds, if a folder doesn't say it)
+#   applies: only in test files            (optional: where the rule holds, if a folder doesn't say it)
+#   until: 2027-03-01                      (optional: when the rule ends: the last day it holds, or an event such as
+#                                          "the redesign is merged"; "never" takes a saved end away. With a ? at the end
+#                                          Claude isn't sure: what is before the ? is saved, and Claude is told to ask)
 #   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
 #   who: Julia                             (optional: default is the git user name)
 #   checked: 1234567890                    (the number this command gives once it has listed the rules to compare with)
@@ -31,7 +34,8 @@
 #   replaces: Install packages with npm    words from a saved rule that goes away: it moves to the archive
 #   old: Install packages with npm         words from a saved rule that stays, followed by what changes in it:
 #   old-folder: packages/legacy              the one module it is about: it moves to that folder's file
-#   old-applies: until 2027-03-01            when or where it holds from now on, if a folder doesn't say it
+#   old-applies: only in packages/legacy     where it holds from now on, if a folder doesn't say it
+#   old-until: 2027-03-01                    when it ends
 #   old-rule: Install the CLI with npm.      its new wording
 #
 # The archive is ~/.claude/never-say-it-twice/archive.md. It is for the developer: nothing loads it into Claude's
@@ -53,7 +57,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- Read the fields ---------------------------------------------------------------------------------------------
-rule='' scope='' applies='' why='' folder='' who='' checked='' show=''
+rule='' scope='' applies='' ends='' why='' folder='' who='' checked='' show=''
 changes=0  # saved rules to change: change_find[i] finds one, change_kind[i] says what to do: show, replace or edit
 while IFS= read -r line || [ -n "$line" ]; do
   value="$(printf '%s' "${line#*:}" | tr '\t\037' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -61,30 +65,32 @@ while IFS= read -r line || [ -n "$line" ]; do
     rule:*)     rule="$value" ;;
     scope:*)    scope="$value" ;;
     applies:*)  applies="$value" ;;
+    until:*)    ends="$value" ;;
     why:*)      why="$value" ;;
     folder:*)   folder="$value" ;;
     who:*)      who="$value" ;;
     checked:*)  checked="$value" ;;
     contradicts:* | replaces:* | old:*)
       [ -n "$value" ] || fail "${line%%:*}: needs a few words from the saved rule."
-      change_find[changes]="$value" change_applies[changes]='' change_rule[changes]='' change_folder[changes]=''
+      change_find[changes]="$value" change_applies[changes]='' change_ends[changes]='' change_rule[changes]='' change_folder[changes]=''
       case "$line" in
         contradicts:*) change_kind[changes]=show show=yes ;;
         replaces:*)    change_kind[changes]=replace ;;
         *)             change_kind[changes]=edit ;;
       esac
       changes=$((changes + 1)) ;;
-    old-applies:* | old-folder:* | old-rule:*)
+    old-applies:* | old-until:* | old-folder:* | old-rule:*)
       if [ "$changes" = 0 ] || [ "${change_kind[changes - 1]}" != edit ]; then
         fail "${line%%:*}: goes after the old: line it belongs to."
       fi
       case "$line" in
         old-applies:*) change_applies[changes - 1]="$value" ;;
+        old-until:*)   change_ends[changes - 1]="$value" ;;
         old-folder:*)  change_folder[changes - 1]="$value" ;;
         *)             change_rule[changes - 1]="$value" ;;
       esac ;;
     '')         ;;
-    *)          fail "each line must start with rule:, scope:, applies:, why:, folder:, who:, checked:, contradicts:, replaces:, old:, old-folder:, old-applies: or old-rule:, and each value must fit on one line." ;;
+    *)          fail "each line must start with rule:, scope:, applies:, until:, why:, folder:, who:, checked:, contradicts:, replaces:, old:, old-folder:, old-applies:, old-until: or old-rule:, and each value must fit on one line." ;;
   esac
 done
 [ -n "$rule" ] || fail "the rule: line is missing."
@@ -92,11 +98,29 @@ case "$scope" in '' | team | personal | everywhere) ;; *) fail "scope: is team, 
 
 sentence() { case "$1" in '' | *[.!?]) printf '%s' "$1" ;; *) printf '%s.' "$1" ;; esac; }
 rule="$(sentence "$rule")" applies="$(sentence "$applies")" why="$(sentence "$why")"
+
+today="$(date +%Y-%m-%d)"
+end_of() {  # end_of TEXT: the end as it is saved, after the word "Until:"
+  local text="$1"
+  case "$text" in [Uu]ntil\ *) text="${text#* }" ;; esac
+  # A rule that is over already is nearly always a date with the wrong year.
+  if [[ "$text" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]] && [[ "${BASH_REMATCH[0]}" < "$today" ]]; then
+    fail "${BASH_REMATCH[0]} has passed, today is $today. Check the date the rule ends."
+  fi
+  sentence "$text"
+}
+ask_end='' no_end=''
+case "$ends" in
+  *\?)                  ask_end=yes ends="$(printf '%s' "$ends" | sed 's/[[:space:]?]*$//')" ;;
+  [Nn]ever | [Nn]ever.) no_end=yes ends='' ;;
+esac
+ends="$(end_of "$ends")" || exit 1
 for ((i = 0; i < changes; i++)); do
   change_applies[i]="$(sentence "${change_applies[i]}")"
+  change_ends[i]="$(end_of "${change_ends[i]}")" || exit 1
   change_rule[i]="$(sentence "${change_rule[i]}")"
   [ "${change_kind[i]}" = edit ] || continue
-  [ -n "${change_applies[i]}${change_folder[i]}${change_rule[i]}" ] || fail "old: needs old-folder:, old-applies: or old-rule: after it."
+  [ -n "${change_applies[i]}${change_ends[i]}${change_folder[i]}${change_rule[i]}" ] || fail "old: needs old-folder:, old-applies:, old-until: or old-rule: after it."
 done
 
 # --- Find the project and the folder -----------------------------------------------------------------------------
@@ -124,15 +148,14 @@ if [ -n "$folder" ]; then dir="$(find_folder "$folder")" || exit 1; fi
 if [ "$scope" = everywhere ] && [ "$dir" != "$root" ]; then fail "a rule for all projects can't be about one folder."; fi
 for ((i = 0; i < changes; i++)); do
   [ -z "${change_folder[i]}" ] || change_folder[i]="$(find_folder "${change_folder[i]}")" || exit 1
-  if [ -n "${change_folder[i]}${change_applies[i]}" ] && [ -z "$applies" ] && [ "$dir" = "$root" ]; then
-    fail "when both rules stay, each says where it holds: add applies: for the new rule, or the folder: of its module."
+  if [ -n "${change_folder[i]}${change_applies[i]}${change_ends[i]}" ] && [ -z "$applies$ends" ] && [ "$dir" = "$root" ]; then
+    fail "when both rules stay, each says where or when it holds: add applies: or until: for the new rule, or the folder: of its module."
   fi
 done
 me="$(git -C "$root" config user.name || id -un)"
 me="${me//[()]/}"  # the saved line ends in "(who, date)", so a name can't hold brackets
 who="${who//[()]/}"
 [ -n "$who" ] || who="$me"
-today="$(date +%Y-%m-%d)"
 
 # --- Never keep a secret -----------------------------------------------------------------------------------------
 has_secret() {  # has_secret TEXT
@@ -164,8 +187,8 @@ has_secret() {  # has_secret TEXT
   done < <(find "$root" -maxdepth "$depth" \( "${skip[@]}" \) -prune -o -name '.env*' -print 2>/dev/null)
   return 1
 }
-text="$(printf '%s\n' "$rule" "$applies" "$why" "$who")"
-for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_applies[i]}"$'\n'"${change_rule[i]}"; done
+text="$(printf '%s\n' "$rule" "$applies" "$ends" "$why" "$who")"
+for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_applies[i]}"$'\n'"${change_ends[i]}"$'\n'"${change_rule[i]}"; done
 if has_secret "$text"; then fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; fi
 
 # --- Read the rules already in place -----------------------------------------------------------------------------
@@ -218,19 +241,20 @@ while IFS= read -r f; do
     END { flush() }' "$f"
 done < "$tmp/files" > "$tmp/items"
 
-split_rule() {  # split_rule TEXT: sets p_rule, p_applies, p_why and p_said from "Rule. Applies: x. Why: y. (who, date)"
-  p_rule="$1" p_applies='' p_why='' p_said=''
+split_rule() {  # split_rule TEXT: sets p_rule and the rest from "Rule. Applies: x. Until: y. Why: z. (who, date)"
+  p_rule="$1" p_applies='' p_ends='' p_why='' p_said=''
   if [[ "$p_rule" =~ \ (\([^\(\)]*,\ [0-9]{4}-[0-9]{2}-[0-9]{2}\))$ ]]; then
     p_said="${BASH_REMATCH[1]}"
     p_rule="${p_rule%" $p_said"}"
   fi
   case "$p_rule" in *" Why: "*) p_why="${p_rule#*" Why: "}" p_rule="${p_rule%%" Why: "*}" ;; esac
+  case "$p_rule" in *" Until: "*) p_ends="${p_rule#*" Until: "}" p_rule="${p_rule%%" Until: "*}" ;; esac
   case "$p_rule" in *" Applies: "*) p_applies="${p_rule#*" Applies: "}" p_rule="${p_rule%%" Applies: "*}" ;; esac
 }
-join_rule() {  # join_rule RULE APPLIES WHY SAID: the other way round
-  printf '%s' "$1${2:+ Applies: $2}${3:+ Why: $3}${4:+ $4}"
+join_rule() {  # join_rule RULE APPLIES UNTIL WHY SAID: the other way round
+  printf '%s' "$1${2:+ Applies: $2}${3:+ Until: $3}${4:+ Why: $4}${5:+ $5}"
 }
-awk_saved='$6 == ENVIRON["RULE"] || index($6, ENVIRON["RULE"] " Why: ") == 1 || index($6, ENVIRON["RULE"] " Applies: ") == 1'
+awk_saved='$6 == ENVIRON["RULE"] || index($6, ENVIRON["RULE"] " Why: ") == 1 || index($6, ENVIRON["RULE"] " Applies: ") == 1 || index($6, ENVIRON["RULE"] " Until: ") == 1'
 RULE="$rule" awk -F "$S" "$awk_saved" "$tmp/items" > "$tmp/copies"  # where this same rule was saved earlier
 saved_item() { FILE="$1" awk -F "$S" '$1 == ENVIRON["FILE"] { print; exit }' "$tmp/copies"; }  # saved_item FILE
 
@@ -313,7 +337,7 @@ widened=''
 : > "$tmp/moved"
 earlier="$(saved_item "$file")"
 if [ -n "$earlier" ]; then
-  if [ -z "$why$applies" ] && [ "$changes" = 0 ]; then
+  if [ -z "$why$applies$ends$no_end" ] && [ "$changes" = 0 ]; then
     echo "Already in $(shown "$file"), nothing changed: - ${earlier##*"$S"}"; exit 0
   fi
 else
@@ -342,6 +366,7 @@ if [ -n "$earlier" ]; then
   split_rule "${earlier##*"$S"}"
   said="${p_said:-$said}"
   applies="${applies:-$p_applies}"
+  [ -n "$no_end" ] || ends="${ends:-$p_ends}"
   if [ -z "$why" ] && [ "$p_why" != "$no_reason." ]; then why="$p_why"; fi
 fi
 
@@ -349,7 +374,7 @@ fi
 changed_text() {  # changed_text NUMBER TEXT
   split_rule "$2"
   if [ -n "${change_rule[$1]}" ]; then p_rule="${change_rule[$1]}" p_said="($me, $today)"; fi
-  join_rule "$p_rule" "${change_applies[$1]:-$p_applies}" "$p_why" "$p_said"
+  join_rule "$p_rule" "${change_applies[$1]:-$p_applies}" "${change_ends[$1]:-$p_ends}" "$p_why" "$p_said"
 }
 
 # --- Compare with the rules in place first -----------------------------------------------------------------------
@@ -379,16 +404,17 @@ if [ -z "$earlier" ] || [ "$changes" != 0 ] || [ -n "$widened" ]; then
       printf '\n| | Saved rule | New rule |\n|---|---|---|\n'
       printf '| Rule | %s | %s |\n' "$(cell "$p_rule")" "$(cell "$rule")"
       [ -z "$p_applies$applies" ] || printf '| Applies | %s | %s |\n' "$(cell "${p_applies:-always}")" "$(cell "${applies:-always}")"
+      [ -z "$p_ends$ends" ] || printf '| Until | %s | %s |\n' "$(cell "${p_ends:-no end}")" "$(cell "${ends:-no end}")"
       printf '| Why | %s | %s |\n' "$(cell "${p_why:-not said}")" "$(cell "${why:-not said}")"
       printf '| Who, when | %s | %s |\n' "$(cell "$(printf '%s' "${p_said:-not known}" | tr -d '()')")" "$(cell "$who, $today")"
       printf '| Where | %s, for %s | %s, not saved yet |\n' "$(shown "$f")" "$(for_whom "$f")" "$place"
       # The same for the menu, where a table doesn't fit.
-      printf 'Saved: "%s" (%s; %s, for %s)\n' "$(join_rule "$p_rule" "$p_applies" "$p_why" '')" \
+      printf 'Saved: "%s" (%s; %s, for %s)\n' "$(join_rule "$p_rule" "$p_applies" "$p_ends" "$p_why" '')" \
         "$(printf '%s' "${p_said:-not known who said it}" | tr -d '()')" "$(shown "$f")" "$(for_whom "$f")" >> "$tmp/question"
     done < "$tmp/hits"
     printf '\nThe question for the menu:\n\nThese rules contradict each other.\n'
     cat "$tmp/question"
-    printf 'New: "%s" (%s, %s; %s)\nWhat should happen?\n\n' "$(join_rule "$rule" "$applies" "$why" '')" "$who" "$today" "$place"
+    printf 'New: "%s" (%s, %s; %s)\nWhat should happen?\n\n' "$(join_rule "$rule" "$applies" "$ends" "$why" '')" "$who" "$today" "$place"
     cat "$(dirname "$0")/../lib/when-rules-contradict.md"
     printf '\nchecked: %s (valid as long as neither rule is reworded)\n' "$number"
     exit 0
@@ -396,7 +422,7 @@ if [ -z "$earlier" ] || [ "$changes" != 0 ] || [ -n "$widened" ]; then
   if [ -s "$tmp/rules" ] && [ "$checked" != "$number" ]; then
     if [ -n "$checked" ]; then echo "Not saved yet: a rule was reworded or a file changed since that check, so compare again."
     else echo "Not saved yet: first compare the new rule with the rules already in place."; fi
-    printf '\nNew rule, for %s: %s\n' "$(where "$dir")" "$(join_rule "$rule" "$applies" "$why" '')"
+    printf '\nNew rule, for %s: %s\n' "$(where "$dir")" "$(join_rule "$rule" "$applies" "$ends" "$why" '')"
     while IFS="$S" read -r i f _ _ _ _ text; do
       if [ "${change_kind[i]}" = replace ]; then echo "Goes away, so leave it out of the comparison: $text"
       else echo "Saved rule: $text"; echo "  becomes: $(changed_text "$i" "$text")${change_folder[i]:+ (moves to ${change_folder[i]#"$root"/})}"; fi
@@ -404,9 +430,9 @@ if [ -z "$earlier" ] || [ "$changes" != 0 ] || [ -n "$widened" ]; then
     cat "$tmp/rules"
     cat <<TEXT
 
-Two rules contradict each other when Claude can't follow both in the same situation, whatever words they use. A rule in a folder's file holds only in that folder, so rules of two different folders don't contradict each other, but a rule of the whole project and a rule of one folder can.
+Two rules contradict each other when Claude can't follow both in the same situation, whatever words they use. A rule in a folder's file holds only in that folder, so rules of two different folders don't contradict each other, but a rule of the whole project and a rule of one folder can. Today is $today: a rule whose "Until:" has passed no longer holds, so it contradicts nothing.
 - Nothing contradicts: run the same command again with one more line, checked: $number
-- A rule in place already says the same for the same place: don't save it again.
+- A rule in place already says the same for the same place: don't save it again. If only its end is new, run this command with that rule's own words and until:.
 - A rule in place contradicts it: don't choose yourself. Run the same command again with one more line, contradicts: and words from that rule. It shows both side by side and explains how to ask the developer.
 TEXT
     exit 0
@@ -415,7 +441,7 @@ fi
 
 # --- Archive the replaced rules ----------------------------------------------------------------------------------
 # Before anything is changed, so a rule is never lost.
-entry="$(join_rule "$rule" "$applies" "${why:-$no_reason.}" "$said")"
+entry="$(join_rule "$rule" "$applies" "$ends" "${why:-$no_reason.}" "$said")"
 archived=''
 while IFS="$S" read -r i f _ _ _ _ text; do
   [ "${change_kind[i]}" = replace ] || continue
@@ -535,7 +561,11 @@ git -C "$root" rev-parse --git-dir >/dev/null 2>&1 &&
 ask=''
 [ -z "$ask_folder" ] || ask="whether this rule is for the whole project or only for one module (it stays in $(shown "$file") until they answer)"
 [ -z "$ask_scope" ] || ask="${ask:+$ask, and }whether it is for the whole team or only for them (it stays in their personal file until they answer)"
+if [ -n "$ask_end" ]; then
+  if [ -n "$ends" ]; then meanwhile="the saved line says 'Until: $ends' for now"; else meanwhile='it is saved without an end for now'; fi
+  ask="${ask:+$ask, and }when exactly it ends ($meanwhile)"
+fi
 [ -n "$why" ] || ask="${ask:+$ask, and }why it matters"
 if [ -n "$ask" ] && [ -z "$earlier" ]; then  # asked once, when the rule is first saved
-  echo "Not said yet. After the task, ask the developer $ask. Use one AskUserQuestion call, so they can pick an answer from a menu; ask in plain text only if a menu does not fit. When they answer, run remember-rule again with the same rule: and folder: lines, and add or change folder:, scope: or why: from their answer."
+  echo "Not said yet. After the task, ask the developer $ask. Use one AskUserQuestion call, so they can pick an answer from a menu; ask in plain text only if a menu does not fit. When they answer, run remember-rule again with the same rule: and folder: lines, and add or change folder:, scope:, until: or why: from their answer."
 fi

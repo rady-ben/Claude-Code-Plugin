@@ -246,13 +246,55 @@ start "a value from the .env of another module is refused too"
 modules; printf 'DB_PASSWORD=correcthorse\n' > src/database/.env
 run "rule: Log in with correcthorse" "folder: web" "scope: team"; says "secret"; [ ! -e web/CLAUDE.md ] && ok || bad "should not be saved"
 
+# --- When a rule ends ---
+start "an end that is known is saved with the rule, and nothing is asked about it"
+run "rule: Use the New Year theme" "scope: team" "until: 2999-01-06" "why: the season"
+has CLAUDE.md "- Use the New Year theme. Until: 2999-01-06. Why: the season. (Sam, "; not_says "Not said yet"
+save "rule: Leave the pricing page alone" "scope: team" "applies: only in web" "until: until the redesign is merged" "why: it would conflict"
+has CLAUDE.md "- Leave the pricing page alone. Applies: only in web. Until: the redesign is merged. Why: it would conflict."
+
+start "no end: nothing is saved or asked about one"
+run "rule: Use pnpm" "scope: team" "why: CI"; hasnt CLAUDE.md "Until:"; not_says "ends"
+
+start "an end that isn't exact: saved as far as it is known, Claude is told to ask, and the answer completes it"
+run "rule: Use the New Year theme" "scope: team" "until: the New Year period is over?" "why: the season"
+has CLAUDE.md "Use the New Year theme. Until: the New Year period is over. Why:"; says "ask the developer when exactly it ends"; says "'Until: the New Year period is over.' for now"
+run "rule: Use the New Year theme" "until: 2999-01-06"
+has CLAUDE.md "Use the New Year theme. Until: 2999-01-06. Why: the season."; count CLAUDE.md "New Year theme" 1; not_says "Not said yet"
+
+start "an end that is unknown: the rule is saved without one, and Claude is told to ask"
+run "rule: Skip the flaky login test" "scope: team" "until: ?" "why: it blocks CI"
+says "when exactly it ends (it is saved without an end for now)"; hasnt CLAUDE.md "Until:"; has CLAUDE.md "Skip the flaky login test. Why:"
+
+start "a later reason or a move keeps the end, and never takes it away"
+run "rule: Use the New Year theme" "until: 2999-01-06"; has CLAUDE.local.md "Until: 2999-01-06."
+run "rule: Use the New Year theme" "scope: team" "why: the season"; has CLAUDE.md "- Use the New Year theme. Until: 2999-01-06. Why: the season."; [ ! -e CLAUDE.local.md ] && ok || bad "should have moved"
+run "rule: Use the New Year theme" "until: never"; has CLAUDE.md "- Use the New Year theme. Why: the season."; hasnt CLAUDE.md "Until:"
+
+start "an end in the past is refused, today isn't"
+run "rule: Use the New Year theme" "scope: team" "until: 2020-01-06"; says "2020-01-06 has passed, today is $(date +%Y-%m-%d)"; [ ! -e CLAUDE.md ] && ok || bad "nothing should be saved"
+run "rule: Use the New Year theme" "scope: team" "until: $(date +%Y-%m-%d)"; has CLAUDE.md "Until: $(date +%Y-%m-%d)."
+
+start "a contradiction shows both ends, and a split by period gives each rule its own"
+printf -- '- Use the plain theme. Until: 2998-05-01. Why: brand. (Julia, 2026-01-02)\n' > CLAUDE.md
+run "rule: Use the New Year theme" "scope: team" "why: the season" "contradicts: plain theme"; says "| Until | 2998-05-01. | no end |"; says "Until: 2998-05-01. Why: brand."
+save "rule: Use the New Year theme" "scope: team" "why: the season" "applies: from 2998-05-02" "old: plain theme" "old-until: 2998-05-01"
+has CLAUDE.md "Use the plain theme. Until: 2998-05-01. Why: brand. (Julia, 2026-01-02)"; has CLAUDE.md "Use the New Year theme. Applies: from 2998-05-02. Why:"
+
+start "replace: the new rule doesn't inherit the old one's end, and the archive keeps it"
+printf -- '- Use the plain theme. Until: 2998-05-01. Why: brand. (Julia, 2026-01-02)\n' > CLAUDE.md
+save "rule: Use the dark theme" "why: new brand" "replaces: plain theme"; hasnt CLAUDE.md "Until:"; has "$archive" "Until: 2998-05-01."
+
+start "a secret in an end is refused"
+run "rule: Use the old login" "scope: team" "until: the token is abc123"; says "secret"; [ ! -e CLAUDE.md ] && ok || bad "nothing should be saved"
+
 # --- Finding the saved rule ---
 start "unclear words change nothing"
 printf -- '- Use npm in web.\n- Use npm in api.\n- Parent:\n  - child one\n' > CLAUDE.md; cp CLAUDE.md before
 run "rule: Use pnpm" "replaces: Use npm"; says "matches 2 saved rules"
 run "rule: Use pnpm" "replaces: nothing like it"; says "no saved rule has"
 run "rule: Use pnpm" "replaces: Parent"; says "more points under it"
-run "rule: Use pnpm" "old: Use npm in web"; says "needs old-folder:, old-applies:"
+run "rule: Use pnpm" "old: Use npm in web"; says "needs old-folder:, old-applies:, old-until:"
 run "rule: Use pnpm" "replaces: npm in web" "old: Use npm in web" "old-rule: x"; says "point at the same"
 cmp -s CLAUDE.md before && ok || bad "CLAUDE.md changed"
 
