@@ -11,6 +11,8 @@
 #   until: 2027-03-01                      (optional: when the rule ends: the last day it holds, or an event such as
 #                                          "the redesign is merged"; "never" takes a saved end away. With a ? at the end
 #                                          Claude isn't sure: what is before the ? is saved, and Claude is told to ask)
+#   ticket: PR #42                         (optional: the pull request, issue or ticket of the work that until: waits for;
+#                                          ? when the developer didn't give one: Claude is told to ask)
 #   why: npm rewrites our lockfile.        (optional: without it, Claude is told to ask)
 #   who: Julia                             (optional: default is the git user name)
 #   checked: 1234567890                    (the number this command gives once it has listed the rules to compare with)
@@ -57,7 +59,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- Read the fields ---------------------------------------------------------------------------------------------
-rule='' scope='' applies='' ends='' why='' folder='' who='' checked='' show=''
+rule='' scope='' applies='' ends='' ticket='' why='' folder='' who='' checked='' show=''
 changes=0  # saved rules to change: change_find[i] finds one, change_kind[i] says what to do: show, replace or edit
 while IFS= read -r line || [ -n "$line" ]; do
   value="$(printf '%s' "${line#*:}" | tr '\t\037' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -66,6 +68,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     scope:*)    scope="$value" ;;
     applies:*)  applies="$value" ;;
     until:*)    ends="$value" ;;
+    ticket:*)   ticket="$value" ;;
     why:*)      why="$value" ;;
     folder:*)   folder="$value" ;;
     who:*)      who="$value" ;;
@@ -90,7 +93,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         *)             change_rule[changes - 1]="$value" ;;
       esac ;;
     '')         ;;
-    *)          fail "each line must start with rule:, scope:, applies:, until:, why:, folder:, who:, checked:, contradicts:, replaces:, old:, old-folder:, old-applies:, old-until: or old-rule:, and each value must fit on one line." ;;
+    *)          fail "each line must start with rule:, scope:, applies:, until:, ticket:, why:, folder:, who:, checked:, contradicts:, replaces:, old:, old-folder:, old-applies:, old-until: or old-rule:, and each value must fit on one line." ;;
   esac
 done
 [ -n "$rule" ] || fail "the rule: line is missing."
@@ -115,6 +118,9 @@ case "$ends" in
   [Nn]ever | [Nn]ever.) no_end=yes ends='' ;;
 esac
 ends="$(end_of "$ends")" || exit 1
+ask_ticket=''
+case "$ticket" in *\?) ask_ticket=yes ticket='' ;; esac  # a number Claude isn't sure about is not saved
+ticket="$(sentence "$ticket")"
 for ((i = 0; i < changes; i++)); do
   change_applies[i]="$(sentence "${change_applies[i]}")"
   change_ends[i]="$(end_of "${change_ends[i]}")" || exit 1
@@ -187,7 +193,7 @@ has_secret() {  # has_secret TEXT
   done < <(find "$root" -maxdepth "$depth" \( "${skip[@]}" \) -prune -o -name '.env*' -print 2>/dev/null)
   return 1
 }
-text="$(printf '%s\n' "$rule" "$applies" "$ends" "$why" "$who")"
+text="$(printf '%s\n' "$rule" "$applies" "$ends" "$ticket" "$why" "$who")"
 for ((i = 0; i < changes; i++)); do text="$text"$'\n'"${change_applies[i]}"$'\n'"${change_ends[i]}"$'\n'"${change_rule[i]}"; done
 if has_secret "$text"; then fail "this looks like it holds a secret. Say where the secret is kept instead of the value."; fi
 
@@ -241,18 +247,19 @@ while IFS= read -r f; do
     END { flush() }' "$f"
 done < "$tmp/files" > "$tmp/items"
 
-split_rule() {  # split_rule TEXT: sets p_rule and the rest from "Rule. Applies: x. Until: y. Why: z. (who, date)"
-  p_rule="$1" p_applies='' p_ends='' p_why='' p_said=''
+split_rule() {  # split_rule TEXT: sets p_rule and the rest from "Rule. Applies: x. Until: y. Ticket: t. Why: z. (who, date)"
+  p_rule="$1" p_applies='' p_ends='' p_ticket='' p_why='' p_said=''
   if [[ "$p_rule" =~ \ (\([^\(\)]*,\ [0-9]{4}-[0-9]{2}-[0-9]{2}\))$ ]]; then
     p_said="${BASH_REMATCH[1]}"
     p_rule="${p_rule%" $p_said"}"
   fi
   case "$p_rule" in *" Why: "*) p_why="${p_rule#*" Why: "}" p_rule="${p_rule%%" Why: "*}" ;; esac
+  case "$p_rule" in *" Ticket: "*) p_ticket="${p_rule#*" Ticket: "}" p_rule="${p_rule%%" Ticket: "*}" ;; esac
   case "$p_rule" in *" Until: "*) p_ends="${p_rule#*" Until: "}" p_rule="${p_rule%%" Until: "*}" ;; esac
   case "$p_rule" in *" Applies: "*) p_applies="${p_rule#*" Applies: "}" p_rule="${p_rule%%" Applies: "*}" ;; esac
 }
-join_rule() {  # join_rule RULE APPLIES UNTIL WHY SAID: the other way round
-  printf '%s' "$1${2:+ Applies: $2}${3:+ Until: $3}${4:+ Why: $4}${5:+ $5}"
+join_rule() {  # join_rule RULE APPLIES UNTIL TICKET WHY SAID: the other way round
+  printf '%s' "$1${2:+ Applies: $2}${3:+ Until: $3}${4:+ Ticket: $4}${5:+ Why: $5}${6:+ $6}"
 }
 awk_saved='$6 == ENVIRON["RULE"] || index($6, ENVIRON["RULE"] " Why: ") == 1 || index($6, ENVIRON["RULE"] " Applies: ") == 1 || index($6, ENVIRON["RULE"] " Until: ") == 1'
 RULE="$rule" awk -F "$S" "$awk_saved" "$tmp/items" > "$tmp/copies"  # where this same rule was saved earlier
@@ -337,7 +344,7 @@ widened=''
 : > "$tmp/moved"
 earlier="$(saved_item "$file")"
 if [ -n "$earlier" ]; then
-  if [ -z "$why$applies$ends$no_end" ] && [ "$changes" = 0 ]; then
+  if [ -z "$why$applies$ends$no_end$ticket" ] && [ "$changes" = 0 ]; then
     echo "Already in $(shown "$file"), nothing changed: - ${earlier##*"$S"}"; exit 0
   fi
 else
@@ -366,15 +373,18 @@ if [ -n "$earlier" ]; then
   split_rule "${earlier##*"$S"}"
   said="${p_said:-$said}"
   applies="${applies:-$p_applies}"
-  [ -n "$no_end" ] || ends="${ends:-$p_ends}"
+  if [ -z "$no_end" ]; then ends="${ends:-$p_ends}" ticket="${ticket:-$p_ticket}"; fi
   if [ -z "$why" ] && [ "$p_why" != "$no_reason." ]; then why="$p_why"; fi
+fi
+if [ -n "$ticket" ] && [ -z "$ends" ]; then
+  fail "ticket: goes with until:, which says what has to happen there for the rule to end, such as 'the redesign is merged'."
 fi
 
 # What each changed rule will say.
 changed_text() {  # changed_text NUMBER TEXT
   split_rule "$2"
   if [ -n "${change_rule[$1]}" ]; then p_rule="${change_rule[$1]}" p_said="($me, $today)"; fi
-  join_rule "$p_rule" "${change_applies[$1]:-$p_applies}" "${change_ends[$1]:-$p_ends}" "$p_why" "$p_said"
+  join_rule "$p_rule" "${change_applies[$1]:-$p_applies}" "${change_ends[$1]:-$p_ends}" "$p_ticket" "$p_why" "$p_said"
 }
 
 # --- Compare with the rules in place first -----------------------------------------------------------------------
@@ -405,16 +415,17 @@ if [ -z "$earlier" ] || [ "$changes" != 0 ] || [ -n "$widened" ]; then
       printf '| Rule | %s | %s |\n' "$(cell "$p_rule")" "$(cell "$rule")"
       [ -z "$p_applies$applies" ] || printf '| Applies | %s | %s |\n' "$(cell "${p_applies:-always}")" "$(cell "${applies:-always}")"
       [ -z "$p_ends$ends" ] || printf '| Until | %s | %s |\n' "$(cell "${p_ends:-no end}")" "$(cell "${ends:-no end}")"
+      [ -z "$p_ticket$ticket" ] || printf '| Ticket | %s | %s |\n' "$(cell "${p_ticket:-none}")" "$(cell "${ticket:-none}")"
       printf '| Why | %s | %s |\n' "$(cell "${p_why:-not said}")" "$(cell "${why:-not said}")"
       printf '| Who, when | %s | %s |\n' "$(cell "$(printf '%s' "${p_said:-not known}" | tr -d '()')")" "$(cell "$who, $today")"
       printf '| Where | %s, for %s | %s, not saved yet |\n' "$(shown "$f")" "$(for_whom "$f")" "$place"
       # The same for the menu, where a table doesn't fit.
-      printf 'Saved: "%s" (%s; %s, for %s)\n' "$(join_rule "$p_rule" "$p_applies" "$p_ends" "$p_why" '')" \
+      printf 'Saved: "%s" (%s; %s, for %s)\n' "$(join_rule "$p_rule" "$p_applies" "$p_ends" "$p_ticket" "$p_why" '')" \
         "$(printf '%s' "${p_said:-not known who said it}" | tr -d '()')" "$(shown "$f")" "$(for_whom "$f")" >> "$tmp/question"
     done < "$tmp/hits"
     printf '\nThe question for the menu:\n\nThese rules contradict each other.\n'
     cat "$tmp/question"
-    printf 'New: "%s" (%s, %s; %s)\nWhat should happen?\n\n' "$(join_rule "$rule" "$applies" "$ends" "$why" '')" "$who" "$today" "$place"
+    printf 'New: "%s" (%s, %s; %s)\nWhat should happen?\n\n' "$(join_rule "$rule" "$applies" "$ends" "$ticket" "$why" '')" "$who" "$today" "$place"
     cat "$(dirname "$0")/../lib/when-rules-contradict.md"
     printf '\nchecked: %s (valid as long as neither rule is reworded)\n' "$number"
     exit 0
@@ -422,7 +433,7 @@ if [ -z "$earlier" ] || [ "$changes" != 0 ] || [ -n "$widened" ]; then
   if [ -s "$tmp/rules" ] && [ "$checked" != "$number" ]; then
     if [ -n "$checked" ]; then echo "Not saved yet: a rule was reworded or a file changed since that check, so compare again."
     else echo "Not saved yet: first compare the new rule with the rules already in place."; fi
-    printf '\nNew rule, for %s: %s\n' "$(where "$dir")" "$(join_rule "$rule" "$applies" "$ends" "$why" '')"
+    printf '\nNew rule, for %s: %s\n' "$(where "$dir")" "$(join_rule "$rule" "$applies" "$ends" "$ticket" "$why" '')"
     while IFS="$S" read -r i f _ _ _ _ text; do
       if [ "${change_kind[i]}" = replace ]; then echo "Goes away, so leave it out of the comparison: $text"
       else echo "Saved rule: $text"; echo "  becomes: $(changed_text "$i" "$text")${change_folder[i]:+ (moves to ${change_folder[i]#"$root"/})}"; fi
@@ -441,7 +452,7 @@ fi
 
 # --- Archive the replaced rules ----------------------------------------------------------------------------------
 # Before anything is changed, so a rule is never lost.
-entry="$(join_rule "$rule" "$applies" "$ends" "${why:-$no_reason.}" "$said")"
+entry="$(join_rule "$rule" "$applies" "$ends" "$ticket" "${why:-$no_reason.}" "$said")"
 archived=''
 while IFS="$S" read -r i f _ _ _ _ text; do
   [ "${change_kind[i]}" = replace ] || continue
@@ -565,7 +576,10 @@ if [ -n "$ask_end" ]; then
   if [ -n "$ends" ]; then meanwhile="the saved line says 'Until: $ends' for now"; else meanwhile='it is saved without an end for now'; fi
   ask="${ask:+$ask, and }when exactly it ends ($meanwhile)"
 fi
+[ -z "$ask_ticket" ] || ask="${ask:+$ask, and }whether there is a pull request, issue or ticket for the work this rule waits for, and its number"
 [ -n "$why" ] || ask="${ask:+$ask, and }why it matters"
 if [ -n "$ask" ] && [ -z "$earlier" ]; then  # asked once, when the rule is first saved
-  echo "Not said yet. After the task, ask the developer $ask. Use one AskUserQuestion call, so they can pick an answer from a menu; ask in plain text only if a menu does not fit. When they answer, run remember-rule again with the same rule: and folder: lines, and add or change folder:, scope:, until: or why: from their answer."
+  echo "Not said yet. After the task, ask the developer $ask."
+  echo
+  cat "$(dirname "$0")/../lib/when-something-is-missing.md"
 fi

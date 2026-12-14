@@ -288,6 +288,32 @@ save "rule: Use the dark theme" "why: new brand" "replaces: plain theme"; hasnt 
 start "a secret in an end is refused"
 run "rule: Use the old login" "scope: team" "until: the token is abc123"; says "secret"; [ ! -e CLAUDE.md ] && ok || bad "nothing should be saved"
 
+start "the ticket of the work a rule waits for is saved with its end"
+run "rule: Leave payments alone" "scope: team" "until: the redesign is merged" "ticket: PR #42" "why: conflicts"
+has CLAUDE.md "- Leave payments alone. Until: the redesign is merged. Ticket: PR #42. Why: conflicts. (Sam, "; not_says "Not said yet"
+save "rule: Keep the old login" "scope: team" "until: the bug is fixed" "why: it crashes"; hasnt CLAUDE.md "fixed. Ticket"; not_says "Not said yet"
+
+start "no number given: the rule is saved, Claude is told to ask and how, and the answer completes it"
+run "rule: Leave payments alone" "scope: team" "until: the redesign is merged" "ticket: ?" "why: conflicts"
+says "whether there is a pull request, issue or ticket"; says "AskUserQuestion"; says "**Ticket**"; hasnt CLAUDE.md "Ticket:"; not_says "when exactly it ends"
+run "rule: Leave payments alone" "ticket: SHOP-123"; count CLAUDE.md "Leave payments alone" 1
+has CLAUDE.md "Until: the redesign is merged. Ticket: SHOP-123. Why: conflicts."; not_says "Not said yet"
+
+start "the ticket stays when the rule changes or moves, and goes away with the end"
+run "rule: Leave payments alone" "until: the redesign is merged" "ticket: issue #17"
+run "rule: Leave payments alone" "scope: team" "until: the redesign is live" "why: conflicts"; has CLAUDE.md "Until: the redesign is live. Ticket: issue #17. Why: conflicts."
+run "rule: Leave payments alone" "until: never"; has CLAUDE.md "- Leave payments alone. Why: conflicts."
+
+start "a ticket needs an end, and a guessed number is not saved"
+run "rule: Leave payments alone" "scope: team" "ticket: PR #42"; says "goes with until:"; [ ! -e CLAUDE.md ] && ok || bad "nothing should be saved"
+run "rule: Leave payments alone" "scope: team" "until: the redesign is merged" "ticket: PR #42?"; hasnt CLAUDE.md "#42"; says "pull request, issue or ticket"
+
+start "a contradiction shows the ticket, and changing the old rule keeps it"
+printf -- '- Use the old form. Until: the redesign is merged. Ticket: PR #42. Why: conflicts. (Julia, 2026-01-02)\n' > CLAUDE.md
+run "rule: Use the new form" "scope: team" "why: faster" "contradicts: old form"; says "| Ticket | PR #42. | none |"; says "Ticket: PR #42. Why: conflicts."
+save "rule: Use the new form" "scope: team" "why: faster" "applies: only in web" "old: old form" "old-applies: everywhere except web"
+has CLAUDE.md "Use the old form. Applies: everywhere except web. Until: the redesign is merged. Ticket: PR #42. Why: conflicts. (Julia, "
+
 # --- Finding the saved rule ---
 start "unclear words change nothing"
 printf -- '- Use npm in web.\n- Use npm in api.\n- Parent:\n  - child one\n' > CLAUDE.md; cp CLAUDE.md before

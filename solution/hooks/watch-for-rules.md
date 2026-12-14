@@ -35,6 +35,7 @@ Each field is a single line. `rule` is required; the others are optional:
 - `who`: only when the developer says the rule comes from someone else. Otherwise the command uses their git name.
 - `applies`: where the rule holds, if not everywhere and a folder doesn't say it: "only in test files".
 - `until`: when the rule ends, if it does. Only here, not in `rule` too.
+- `ticket`: the pull request, issue or ticket of the work that `until` waits for: "PR #42", "issue #17", "SHOP-123".
 
 When there are rules in place already, the command doesn't save at once. It lists them, from every instruction file in the project and the developer's own, and gives a number. Compare the new rule with each one by what it means, not by its words: two rules contradict each other when you couldn't follow both in the same situation. "Use pnpm" contradicts "Install packages with npm"; "Use pnpm" and "Keep dependencies few" go together.
 - Nothing contradicts: run the same command again with the `checked:` line it gives. This needs no word to the developer.
@@ -66,9 +67,10 @@ Following them: a module's rules load only when you open one of its files with t
 Some rules end: the developer says so ("until the redesign is merged"), or the rule is about something temporary: a season, a sale, an event, a release, a freeze, a migration, a workaround. "Use the New Year theme for the UI" ends when the New Year period is over, even if nobody says it.
 - You know when: `until` is the last day it holds, worked out from today's date (`until: 2027-03-01`), or an event a later session can recognise (`until: the redesign is merged`).
 - It ends, but you don't know exactly when: write what you do know with a `?` after it, `until: the New Year period is over?`, or only `until: ?`. What is before the `?` is saved until they answer. Never make up a date.
+- It ends with work going on in this project (a redesign, a migration, a refactoring, a feature, a bug to fix): say in `until` what has to happen, and give the number of its pull request, issue or ticket in `ticket`, so a later session can look up whether it is done. If the developer didn't give a number, write `ticket: ?`: the command tells you to ask whether there is one. Not for an end that isn't work on the project, such as a date, a season or an audit.
 - No sign of an end, as for most rules: leave `until` out and don't ask. That things may change one day is not an end.
 
-Following them: once the `Until:` of a saved rule has passed, the rule no longer holds. Don't follow it, say so in one line and offer to remove it. For an event, look in the project (git log, files); if you can't tell, the rule still holds.
+Following them: once the `Until:` of a saved rule has passed, the rule no longer holds. Don't follow it, say so in one line and offer to remove it. For an event, look in the project (git log, files), and look up its `Ticket:` there or with a tool you have for it, such as `gh`. If you can't tell, the rule still holds.
 
 ## Who the rule is for
 
@@ -85,34 +87,8 @@ What the developer says usually tells you:
 
 A bare order such as "always use early returns" or "never use emojis in commits" fits both a team and one person. Then leave `scope` out and ask; a guess could put one person's taste in everyone's file. The rule waits in the developer's personal file until they answer.
 
-## When the place, the scope, the end or the reason is missing
+## When something is missing
 
-Save the rule with what you know and do the task. Once it is done, ask for what is missing, and only that. The developer should be able to answer with the arrow keys, so ask with the `AskUserQuestion` tool, which shows a menu, and not with a question in your reply.
-
-One call holds everything you need to ask, with one menu for each thing that is missing. Each question quotes the rule, because the developer may not see your earlier text while the menu is open.
-
-**Place**: "Where does this rule hold: 'Validate every input'?"
-- Only in authentication: saved in `src/auth/CLAUDE.md`, loaded only when working there (`folder: src/auth`). Add a second module if it is as likely.
-- The whole project: saved in the top folder (`folder: .`)
-
-**Scope**: "Who is this rule for: 'Use arrow functions for components'?"
-- The whole team: saved in `CLAUDE.md`, shared through git (`team`)
-- Only me, in this project: saved in `CLAUDE.local.md`, kept out of git (`personal`)
-- Only me, in all my projects: saved in `~/.claude/CLAUDE.md` (`everywhere`; left out when the rule is about one module. If they pick it, the place no longer matters)
-
-**End**, only after a `?`: "When does this rule end: 'Use the New Year theme for the UI'?"
-- Two or three likely ends: "After 6 January" (`until: 2027-01-06`), "After 31 January"
-- It doesn't end (`until: never`)
-
-**Reason**: "Why does this rule matter: 'Use arrow functions for components'?"
-- Two or three reasons that are likely in this project, each a few words long and clearly different from the others. They are suggestions: only the one the developer picks is saved as `why`.
-- The menu adds a choice for typing another answer by itself, so don't add one.
-
-Ask in plain text instead, at the end of your reply, when a menu would be harder to answer than a question:
-- there are more than four things to ask, the most one call can hold
-- you can't think of two believable reasons, so the options would only be filler (the rest can still be a menu)
-- `AskUserQuestion` isn't available
-
-When they answer, run the command again with the same `rule` and the `folder`, `scope`, `until` or `why` they gave. It completes the saved line, and moves it to the right file if needed. If they close the menu, don't answer or don't know, leave it and don't ask again.
+When the place, the scope, the end, the ticket or the reason isn't known, save the rule with what you know and do the task. The command says what to ask once the task is done, and how: with one `AskUserQuestion` menu, which the developer can answer with the arrow keys, and not with a question in your reply.
 
 The same goes for any other choice you need from them about a rule, such as which of two saved rules they mean: a menu when there are two to four clear answers, a plain question otherwise.
