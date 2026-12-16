@@ -1,11 +1,13 @@
 {
-  "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "name": "remember-plugin",
+  "owner": {
+    "name": "Radhouane Benbrahim"
+  },
   "plugins": [
     {
-      "name": "never-say-it-twice",
+      "name": "remember-plugin",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Remember-Plugin gives Claude Code a project memory. It notices the rules you mention while working and saves them where they belong, with who said them, when, why, and when they end, to be able to archive them at the right time. It also helps organizations by applying rules where they belong, resolving conflicts, and enforcing the important rules."
     }
   ]
 }
